@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+"""Authenticated dual-role local dashboard for RAMABOT V3 room navigation.
+
+This dashboard is an operational interface, not a medical device or safety system.
+"""
 import argparse
 import getpass
 import hashlib
@@ -6,1068 +10,1145 @@ import hmac
 import json
 import math
 import os
+import re
 import secrets
+import socket
+import ssl
 import subprocess
+import tempfile
 import threading
 import time
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 import rclpy
+from action_msgs.msg import GoalStatus
 from rclpy.action import ActionClient
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
-from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav2_msgs.action import NavigateToPose
 from std_srvs.srv import Empty
 import tf2_ros
 import yaml
 
-WAYPOINT_DIR = os.path.expanduser('~/ramabot_waypoints')
-WAYPOINT_FILE = os.path.join(WAYPOINT_DIR, 'classrooms_waypoints.yaml')
-AUTH_FILE = os.path.join(WAYPOINT_DIR, 'dashboard_auth.json')
-SESSION_COOKIE_NAME = 'rama_admin_session'
-SESSION_TTL_SEC = 8 * 3600
+WAYPOINT_DIR = os.path.expanduser("~/ramabot_waypoints")
+WAYPOINT_FILE = os.path.join(WAYPOINT_DIR, "classrooms_waypoints.yaml")
+AUTH_FILE = os.path.join(WAYPOINT_DIR, "dashboard_auth.json")
+CERT_DIR = os.path.join(WAYPOINT_DIR, "certs")
+SESSION_COOKIE_NAME = "rama_session"
+SESSION_TTL_SEC = 8 * 60 * 60
+MAX_REQUEST_BYTES = 16 * 1024
+ROOM_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
+PASSWORD_ITERATIONS = 310_000
 
 DEFAULT_ROOMS = {
-    'Home': {'label': 'Homing Position (Base)', 'x': 0.908, 'y': -2.923, 'qz': 0.73379, 'qw': 0.67938, 'calibrated': True},
-    'R_MST_3_03': {'label': 'R MST 3.03', 'x': 12.180, 'y': 1.346, 'qz': 0.74064, 'qw': 0.67190, 'calibrated': True},
-    'R_MST_3_04': {'label': 'R MST 3.04', 'x': 15.560, 'y': 1.360, 'qz': 0.70711, 'qw': 0.70711, 'calibrated': True},
-    'R_MST_3_05': {'label': 'R MST 3.05', 'x': 15.438, 'y': -1.180, 'qz': -0.66077, 'qw': 0.75059, 'calibrated': True},
-    'R_MST_3_06': {'label': 'R MST 3.06', 'x': 12.373, 'y': -1.314, 'qz': -0.71808, 'qw': 0.69596, 'calibrated': True},
+    "Home": {"label": "Homing Position (Base)", "x": 0.908, "y": -2.923, "qz": 0.73379, "qw": 0.67938, "calibrated": True},
+    "R_MST_3_03": {"label": "R MST 3.03", "x": 12.180, "y": 1.346, "qz": 0.74064, "qw": 0.67190, "calibrated": True},
+    "R_MST_3_04": {"label": "R MST 3.04", "x": 15.560, "y": 1.360, "qz": 0.70711, "qw": 0.70711, "calibrated": True},
+    "R_MST_3_05": {"label": "R MST 3.05", "x": 15.438, "y": -1.180, "qz": -0.66077, "qw": 0.75059, "calibrated": True},
+    "R_MST_3_06": {"label": "R MST 3.06", "x": 12.373, "y": -1.314, "qz": -0.71808, "qw": 0.69596, "calibrated": True},
 }
 
-# Hook ekstensi untuk integrasi fitur masa depan (mis. /api/ext/medical_vitals)
-# Format: {'/api/ext/nama': callable(ros_node, body_or_none) -> (http_code, dict_payload)}
 EXTENSION_GET_HANDLERS = {}
 EXTENSION_POST_HANDLERS = {}
 
 
-# ==============================================================================
-# 1. MODUL AUTENTIKASI ADMIN (PBKDF2-HMAC-SHA256)
-# ==============================================================================
-def _hash_password(password: str, salt_hex: str = None):
-    salt = bytes.fromhex(salt_hex) if salt_hex else os.urandom(16)
-    dk = hashlib.pbkdf2_hmac('sha256', password.encode('utf-8'), salt, 100_000)
-    return salt.hex(), dk.hex()
+def _detect_local_ipv4s():
+    ips = {"127.0.0.1", "192.168.137.8"}
+    try:
+        out = subprocess.check_output(["hostname", "-I"], text=True, timeout=2.0)
+        for token in out.split():
+            if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", token):
+                ips.add(token)
+    except Exception:
+        pass
+    return sorted(ips)
 
 
-def save_auth_credentials(username: str, password: str):
-    os.makedirs(WAYPOINT_DIR, exist_ok=True)
-    salt_hex, hash_hex = _hash_password(password)
-    payload = {
-        'username': username.strip(),
-        'salt': salt_hex,
-        'password_hash': hash_hex
-    }
-    with open(AUTH_FILE, 'w', encoding='utf-8') as f:
-        json.dump(payload, f, indent=2)
-    os.chmod(AUTH_FILE, 0o600)
+def ensure_dynamic_tls_cert(certfile, keyfile):
+    """Ensure self-signed TLS certificate includes all current DHCP IPv4 addresses in SAN."""
+    os.makedirs(os.path.dirname(certfile), exist_ok=True)
+    hostname = socket.gethostname()
+    ips = _detect_local_ipv4s()
+    san_entries = [f"DNS:{hostname}.local", f"DNS:{hostname}", "DNS:localhost"] + [f"IP:{ip}" for ip in ips]
+    san_str = ",".join(san_entries)
+    san_stamp_file = certfile + ".san"
+
+    if os.path.exists(certfile) and os.path.exists(keyfile) and os.path.exists(san_stamp_file):
+        try:
+            with open(san_stamp_file, "r", encoding="utf-8") as f:
+                if f.read().strip() == san_str:
+                    return ips
+        except OSError:
+            pass
+
+    subprocess.run(
+        [
+            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "365",
+            "-keyout", keyfile, "-out", certfile,
+            "-subj", f"/CN={hostname}.local",
+            "-addext", f"subjectAltName={san_str}",
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    os.chmod(keyfile, 0o600)
+    with open(san_stamp_file, "w", encoding="utf-8") as f:
+        f.write(san_str)
+    return ips
+
+
+def _password_record(password):
+    salt = os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PASSWORD_ITERATIONS)
+    return {"salt": salt.hex(), "password_hash": digest.hex()}
+
+
+def _atomic_json_write(path, payload, mode=0o600):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(prefix=".dashboard-", dir=os.path.dirname(path))
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_path, path)
+    except Exception:
+        try:
+            os.unlink(temp_path)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def save_auth_credentials(username, password, role):
+    username = username.strip()
+    if role not in ("admin", "operator"):
+        raise ValueError("Role harus admin atau operator.")
+    if not username or len(username) > 64:
+        raise ValueError("Username wajib diisi dan maksimal 64 karakter.")
+    if len(password) < 12:
+        raise ValueError("Gunakan password minimal 12 karakter.")
+    users = {}
+    if os.path.exists(AUTH_FILE):
+        with open(AUTH_FILE, "r", encoding="utf-8") as stream:
+            current = json.load(stream)
+            users = current.get("users", {})
+    users[username] = {"role": role, **_password_record(password)}
+    _atomic_json_write(AUTH_FILE, {"users": users})
 
 
 class AuthManager:
     def __init__(self):
         self.lock = threading.Lock()
-        self.sessions = {}         # token -> expiry_timestamp
-        self.failed_attempts = {}  # client_ip -> [count, lock_until]
-        self._ensure_auth_file()
-
-    def _ensure_auth_file(self):
+        self.sessions = {}
+        self.failed_attempts = {}
         if not os.path.exists(AUTH_FILE):
-            save_auth_credentials('admin', 'ramabot2026')
+            raise RuntimeError(
+                f"Kredensial belum dibuat. Jalankan --set-auth admin dan --set-auth operator. File: {AUTH_FILE}"
+            )
+        with open(AUTH_FILE, "r", encoding="utf-8") as stream:
+            self.users = json.load(stream).get("users", {})
+        roles = {record.get("role") for record in self.users.values()}
+        if not {"admin", "operator"}.issubset(roles):
+            raise RuntimeError(
+                f"Harus ada akun admin dan operator di {AUTH_FILE}; jalankan --set-auth untuk masing-masing role."
+            )
 
-    def _load_auth(self):
-        with open(AUTH_FILE, 'r', encoding='utf-8') as f:
-            return json.load(f)
-
-    def authenticate(self, username: str, password: str, client_ip: str):
+    def authenticate(self, username, password, client_ip):
         now = time.time()
         with self.lock:
-            rec = self.failed_attempts.get(client_ip, [0, 0.0])
-            if now < rec[1]:
-                wait_s = int(rec[1] - now)
-                return False, None, f"Terlalu banyak percobaan gagal. Coba lagi dalam {wait_s} detik."
+            count, locked_until = self.failed_attempts.get(client_ip, (0, 0.0))
+            if now < locked_until:
+                return False, None, "Terlalu banyak percobaan. Coba lagi setelah 30 detik."
 
-        creds = self._load_auth()
-        user_ok = hmac.compare_digest(username.strip(), creds.get('username', ''))
-        _, candidate_hash = _hash_password(password, creds.get('salt', ''))
-        pass_ok = hmac.compare_digest(candidate_hash, creds.get('password_hash', ''))
-
-        with self.lock:
-            if user_ok and pass_ok:
-                self.failed_attempts.pop(client_ip, None)
-                token = secrets.token_urlsafe(32)
-                self.sessions[token] = now + SESSION_TTL_SEC
-                return True, token, "Login Admin berhasil."
-            else:
-                count = rec[0] + 1
-                lock_until = (now + 30.0) if count >= 5 else 0.0
-                if count >= 5:
-                    count = 0
-                self.failed_attempts[client_ip] = [count, lock_until]
-                return False, None, "Username atau password Admin salah."
-
-    def is_valid_admin(self, cookie_header: str) -> bool:
-        if not cookie_header:
-            return False
-        cookie = SimpleCookie()
+        record = self.users.get(username.strip())
+        salt_hex = record.get("salt") if record else "00" * 16
         try:
-            cookie.load(cookie_header)
-        except Exception:
-            return False
-        if SESSION_COOKIE_NAME not in cookie:
-            return False
-        token = cookie[SESSION_COOKIE_NAME].value
-        now = time.time()
-        with self.lock:
-            exp = self.sessions.get(token)
-            if exp is None:
-                return False
-            if now > exp:
-                self.sessions.pop(token, None)
-                return False
-            return True
-
-    def revoke_session(self, cookie_header: str):
-        if not cookie_header:
-            return
-        cookie = SimpleCookie()
-        try:
-            cookie.load(cookie_header)
-            if SESSION_COOKIE_NAME in cookie:
-                token = cookie[SESSION_COOKIE_NAME].value
-                with self.lock:
-                    self.sessions.pop(token, None)
-        except Exception:
-            pass
-
-
-# ==============================================================================
-# 2. NODE INTI ROS 2 NAV2 & TELEMETRI SISTEM
-# ==============================================================================
-class RoomNavNode(Node):
-    def __init__(self):
-        super().__init__('room_nav_dashboard')
-        self.tf_buffer = tf2_ros.Buffer()
-        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
-        self.nav_client = ActionClient(self, NavigateToPose, 'navigate_to_pose')
-        self.global_loc_client = self.create_client(Empty, 'reinitialize_global_localization')
-        self.cmd_vel_pub = self.create_publisher(Twist, 'cmd_vel', 10)
-        self.amcl_sub = self.create_subscription(
-            PoseWithCovarianceStamped, 'amcl_pose', self._amcl_cb, 10
+            salt = bytes.fromhex(salt_hex)
+        except ValueError:
+            salt = b"\0" * 16
+        candidate = hashlib.pbkdf2_hmac(
+            "sha256", password.encode("utf-8"), salt, PASSWORD_ITERATIONS
+        ).hex()
+        valid = bool(
+            record
+            and hmac.compare_digest(candidate, record.get("password_hash", ""))
         )
 
-        self.lock = threading.Lock()
+        with self.lock:
+            if valid:
+                self.failed_attempts.pop(client_ip, None)
+                token = secrets.token_urlsafe(32)
+                self.sessions[token] = (
+                    now + SESSION_TTL_SEC,
+                    username.strip(),
+                    record["role"],
+                )
+                return True, (token, record["role"]), "Login berhasil."
+            count += 1
+            locked_until = now + 30.0 if count >= 5 else 0.0
+            self.failed_attempts[client_ip] = (0 if locked_until else count, locked_until)
+        return False, None, "Username atau password salah."
+
+    def session(self, cookie_header):
+        cookie = SimpleCookie()
+        try:
+            cookie.load(cookie_header or "")
+            token = cookie[SESSION_COOKIE_NAME].value
+        except Exception:
+            return None
+        with self.lock:
+            item = self.sessions.get(token)
+            if item is None:
+                return None
+            if time.time() >= item[0]:
+                self.sessions.pop(token, None)
+                return None
+            return {"username": item[1], "role": item[2]}
+
+    def revoke(self, cookie_header):
+        cookie = SimpleCookie()
+        try:
+            cookie.load(cookie_header or "")
+            token = cookie[SESSION_COOKIE_NAME].value
+        except Exception:
+            return
+        with self.lock:
+            self.sessions.pop(token, None)
+
+
+class RoomNavNode(Node):
+    def __init__(self):
+        super().__init__("room_nav_dashboard")
+        self.tf_buffer = tf2_ros.Buffer()
+        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
+        self.nav_client = ActionClient(self, NavigateToPose, "navigate_to_pose")
+        self.global_loc_client = self.create_client(Empty, "reinitialize_global_localization")
+        self.amcl_sub = self.create_subscription(
+            PoseWithCovarianceStamped, "amcl_pose", self._amcl_cb, 10
+        )
+        self.lock = threading.RLock()
         self.waypoints = self._load_waypoints()
         self.active_goal_handle = None
+        self.goal_pending = False
         self.amcl_xy_cov = 999.0
         self.localizing_active = False
-        self.client_locked = False  # True = kunci akses Client saat pengujian/kalibrasi
+        self.client_locked = False
+        self._health_cache = (0.0, {"ram": "-", "temp": "-", "ips": _detect_local_ipv4s()})
         self.nav_status = {
-            'state': 'IDLE',
-            'target_room': '-',
-            'distance_remaining': 0.0,
-            'message': 'Robot siap menerima tugas pengantaran (Lantai 3 Gedung MST).'
+            "state": "IDLE",
+            "target_room": "-",
+            "distance_remaining": 0.0,
+            "message": "Robot siap menerima perintah pengantaran.",
         }
-        self.get_logger().info(f'Node Dual-Panel Dashboard aktif. Waypoint: {WAYPOINT_FILE}')
+        self.get_logger().info(f"Dashboard aktif. Waypoint: {WAYPOINT_FILE}")
 
     def _amcl_cb(self, msg):
-        cov = msg.pose.covariance
+        covariance = msg.pose.covariance
         with self.lock:
-            self.amcl_xy_cov = round(float(cov[0] + cov[7]), 4)
+            self.amcl_xy_cov = round(float(covariance[0] + covariance[7]), 4)
 
     def _load_waypoints(self):
         os.makedirs(WAYPOINT_DIR, exist_ok=True)
         if os.path.exists(WAYPOINT_FILE):
-            with open(WAYPOINT_FILE, 'r', encoding='utf-8') as f:
-                data = yaml.safe_load(f) or {}
-                if 'rooms' in data and isinstance(data['rooms'], dict):
-                    rooms = data['rooms']
-                    if 'Home' not in rooms:
-                        ordered = {'Home': dict(DEFAULT_ROOMS['Home'])}
-                        ordered.update(rooms)
-                        self._save_waypoints_to_disk(ordered)
-                        return ordered
-                    return rooms
-        self._save_waypoints_to_disk(DEFAULT_ROOMS)
-        return json.loads(json.dumps(DEFAULT_ROOMS))
+            with open(WAYPOINT_FILE, "r", encoding="utf-8") as stream:
+                data = yaml.safe_load(stream) or {}
+            rooms = data.get("rooms")
+            if not isinstance(rooms, dict):
+                raise ValueError(f"Format waypoint tidak valid: {WAYPOINT_FILE}")
+            rooms = dict(rooms)
+            rooms.setdefault("Home", dict(DEFAULT_ROOMS["Home"]))
+            self._validate_rooms(rooms)
+            return rooms
+        rooms = json.loads(json.dumps(DEFAULT_ROOMS))
+        self._save_waypoints_to_disk(rooms)
+        return rooms
 
-    def _save_waypoints_to_disk(self, data):
-        os.makedirs(WAYPOINT_DIR, exist_ok=True)
-        with open(WAYPOINT_FILE, 'w', encoding='utf-8') as f:
-            yaml.safe_dump({'map_reference': 'ramabot_map.yaml', 'rooms': data}, f, sort_keys=False)
+    @staticmethod
+    def _validate_rooms(rooms):
+        for room_id, room in rooms.items():
+            if not isinstance(room_id, str) or not ROOM_ID_RE.fullmatch(room_id):
+                raise ValueError(f"ID waypoint tidak valid: {room_id!r}")
+            if not isinstance(room, dict) or not isinstance(room.get("label", room_id), str):
+                raise ValueError(f"Data waypoint tidak valid: {room_id}")
+            if room.get("calibrated", False):
+                coords = [room.get(key) for key in ("x", "y", "qz", "qw")]
+                if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in coords):
+                    raise ValueError(f"Koordinat waypoint tidak valid: {room_id}")
+
+    def _save_waypoints_to_disk(self, rooms):
+        self._validate_rooms(rooms)
+        fd, temp_path = tempfile.mkstemp(prefix=".waypoints-", dir=WAYPOINT_DIR)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                yaml.safe_dump(
+                    {"map_reference": "ramabot_map.yaml", "rooms": rooms},
+                    stream,
+                    sort_keys=False,
+                )
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temp_path, WAYPOINT_FILE)
+        except Exception:
+            try:
+                os.unlink(temp_path)
+            except FileNotFoundError:
+                pass
+            raise
 
     def get_jetson_health(self):
-        mem_str = "-"
-        temp_str = "-"
+        now = time.monotonic()
+        with self.lock:
+            if now - self._health_cache[0] < 5.0:
+                return dict(self._health_cache[1])
+        values = {"ram": "-", "temp": "-", "ips": [ip for ip in _detect_local_ipv4s() if ip != "127.0.0.1"]}
         try:
-            with open('/proc/meminfo', 'r', encoding='utf-8') as f:
-                lines = {line.split(':')[0]: int(line.split(':')[1].strip().split()[0]) for line in f if ':' in line}
-            total_mb = lines.get('MemTotal', 0) / 1024.0
-            avail_mb = lines.get('MemAvailable', 0) / 1024.0
-            used_mb = total_mb - avail_mb
-            mem_str = f"{used_mb:.0f}/{total_mb:.0f} MB"
-        except Exception:
+            with open("/proc/meminfo", "r", encoding="utf-8") as stream:
+                mem = {
+                    line.split(":")[0]: int(line.split(":")[1].strip().split()[0])
+                    for line in stream
+                    if ":" in line
+                }
+            total = mem.get("MemTotal", 0) / 1024.0
+            available = mem.get("MemAvailable", 0) / 1024.0
+            values["ram"] = f"{total - available:.0f} / {total:.0f} MB"
+        except (OSError, ValueError, IndexError):
             pass
         try:
-            with open('/sys/devices/virtual/thermal/thermal_zone0/temp', 'r', encoding='utf-8') as f:
-                temp_c = int(f.read().strip()) / 1000.0
-            temp_str = f"{temp_c:.1f}°C"
-        except Exception:
+            with open("/sys/devices/virtual/thermal/thermal_zone0/temp", "r", encoding="utf-8") as stream:
+                values["temp"] = f"{int(stream.read().strip()) / 1000.0:.1f} °C"
+        except (OSError, ValueError):
             pass
-        return {'ram': mem_str, 'temp': temp_str}
+        with self.lock:
+            self._health_cache = (now, values)
+        return dict(values)
 
     def get_current_pose(self):
         try:
-            trans = self.tf_buffer.lookup_transform('map', 'base_link', rclpy.time.Time())
-            t = trans.transform.translation
-            r = trans.transform.rotation
-            siny_cosp = 2.0 * (r.w * r.z + r.x * r.y)
-            cosy_cosp = 1.0 - 2.0 * (r.y * r.y + r.z * r.z)
-            yaw_deg = math.degrees(math.atan2(siny_cosp, cosy_cosp))
+            transform = self.tf_buffer.lookup_transform("map", "base_link", rclpy.time.Time())
+            t = transform.transform.translation
+            r = transform.transform.rotation
+            yaw = math.degrees(math.atan2(2 * (r.w * r.z + r.x * r.y),
+                                          1 - 2 * (r.y * r.y + r.z * r.z)))
             with self.lock:
-                cov_val = self.amcl_xy_cov
+                covariance = self.amcl_xy_cov
             return {
-                'valid': True,
-                'x': round(t.x, 3),
-                'y': round(t.y, 3),
-                'qz': round(r.z, 5),
-                'qw': round(r.w, 5),
-                'yaw_deg': round(yaw_deg, 1),
-                'cov': cov_val
+                "valid": True, "x": round(t.x, 3), "y": round(t.y, 3),
+                "qz": round(r.z, 5), "qw": round(r.w, 5),
+                "yaw_deg": round(yaw, 1), "cov": covariance,
             }
-        except Exception as e:
-            return {'valid': False, 'error': str(e)}
+        except Exception as exc:
+            return {"valid": False, "error": str(exc)}
 
-    def get_client_snapshot(self):
+    def get_client_snapshot(self, username="operator"):
         with self.lock:
-            public_rooms = {}
-            for room_id, info in self.waypoints.items():
-                public_rooms[room_id] = {
-                    'label': info.get('label', room_id),
-                    'calibrated': bool(info.get('calibrated', False))
+            rooms = {
+                room_id: {
+                    "label": info.get("label", room_id),
+                    "calibrated": bool(info.get("calibrated", False)),
                 }
-            status_copy = dict(self.nav_status)
-            locked = self.client_locked
-        return {
-            'rooms': public_rooms,
-            'status': status_copy,
-            'client_locked': locked
-        }
+                for room_id, info in self.waypoints.items()
+            }
+            return {
+                "user": username,
+                "rooms": rooms,
+                "status": dict(self.nav_status),
+                "client_locked": self.client_locked,
+            }
 
-    def get_admin_snapshot(self):
+    def get_admin_snapshot(self, username="admin"):
         with self.lock:
-            rooms_copy = json.loads(json.dumps(self.waypoints))
-            status_copy = dict(self.nav_status)
+            rooms = json.loads(json.dumps(self.waypoints))
+            status = dict(self.nav_status)
             locked = self.client_locked
         return {
-            'pose': self.get_current_pose(),
-            'health': self.get_jetson_health(),
-            'rooms': rooms_copy,
-            'status': status_copy,
-            'client_locked': locked
+            "user": username,
+            "hostname": f"{socket.gethostname()}.local",
+            "pose": self.get_current_pose(),
+            "health": self.get_jetson_health(),
+            "rooms": rooms,
+            "status": status,
+            "client_locked": locked,
         }
 
-    def set_client_lock(self, locked: bool):
+    def set_client_lock(self, locked):
         with self.lock:
             self.client_locked = bool(locked)
-        state_txt = "DIKUNCI (Mode Pengujian/Admin)" if self.client_locked else "DIBUKA (Operasional Normal)"
-        self.get_logger().info(f'Status akses Client: {state_txt}')
-        return True, f"Akses panel Client kini {state_txt}."
+        self.get_logger().warning(f"Panel operator {'dikunci' if locked else 'dibuka'}.")
+        return True, f"Akses operator {'dikunci (Mode Pengujian)' if locked else 'dibuka (Operasional Normal)'}."
 
-    def record_room_waypoint(self, room_id, custom_label=None):
+    def record_room_waypoint(self, room_id, label):
+        if not isinstance(room_id, str) or not ROOM_ID_RE.fullmatch(room_id):
+            return False, "ID waypoint tidak valid."
+        label = (label or room_id).strip()
+        if not label or len(label) > 80:
+            return False, "Label wajib diisi dan maksimal 80 karakter."
         pose = self.get_current_pose()
-        if not pose['valid']:
+        if not pose["valid"]:
             return False, f"TF map->base_link belum tersedia: {pose['error']}"
-
         with self.lock:
-            if room_id not in self.waypoints:
-                self.waypoints[room_id] = {'label': custom_label or room_id}
-            if custom_label:
-                self.waypoints[room_id]['label'] = custom_label
-            self.waypoints[room_id].update({
-                'x': pose['x'],
-                'y': pose['y'],
-                'qz': pose['qz'],
-                'qw': pose['qw'],
-                'calibrated': True
+            updated = json.loads(json.dumps(self.waypoints))
+            updated.setdefault(room_id, {"label": label})
+            updated[room_id].update({
+                "label": label, "x": pose["x"], "y": pose["y"],
+                "qz": pose["qz"], "qw": pose["qw"], "calibrated": True,
             })
-            self._save_waypoints_to_disk(self.waypoints)
+            self._save_waypoints_to_disk(updated)
+            self.waypoints = updated
+        self.get_logger().info(f"Waypoint {room_id} dikalibrasi.")
+        return True, f"Waypoint {label} berhasil disimpan ({pose['x']}, {pose['y']})."
 
-        msg = f"Koordinat {room_id} tersimpan: x={pose['x']}, y={pose['y']}, yaw={pose['yaw_deg']}°"
-        self.get_logger().info(msg)
-        return True, msg
-
-    def start_auto_localize(self, go_home_after=True):
+    def start_auto_localize(self, go_home=True):
         with self.lock:
-            if self.localizing_active:
-                return False, "Proses auto-lokalisasi sedang berjalan."
-            if self.active_goal_handle is not None:
-                return False, "Hentikan navigasi aktif terlebih dahulu sebelum auto-lokalisasi."
-            if go_home_after and not self.waypoints.get('Home', {}).get('calibrated', False):
-                return False, "Titik Home belum dikalibrasi. Simpan posisi Home terlebih dahulu."
-
+            if self.localizing_active or self.goal_pending or self.active_goal_handle:
+                return False, "Hentikan proses navigasi aktif sebelum lokalisasi."
+            if go_home and not self.waypoints.get("Home", {}).get("calibrated", False):
+                return False, "Waypoint Home belum dikalibrasi."
         if not self.global_loc_client.wait_for_service(timeout_sec=2.0):
             return False, "Layanan AMCL /reinitialize_global_localization belum aktif."
-
         self.global_loc_client.call_async(Empty.Request())
         with self.lock:
             self.localizing_active = True
             self.amcl_xy_cov = 999.0
             self.nav_status.update({
-                'state': 'LOCALIZING',
-                'target_room': 'Homing Position (Base)' if go_home_after else 'Self-Pose',
-                'distance_remaining': 0.0,
-                'message': 'Menyebar partikel AMCL & berputar pelan untuk kalibrasi posisi...'
+                "state": "LOCALIZING",
+                "target_room": "Home" if go_home else "Self-Pose",
+                "distance_remaining": 0.0,
+                "message": "AMCL sedang menyebar ulang partikel; pantau konvergensi kovariansi.",
             })
+        threading.Thread(target=self._monitor_localization, args=(go_home,), daemon=True).start()
+        return True, "Permintaan lokalisasi AMCL dikirim. Pastikan robot dalam pengawasan."
 
-        threading.Thread(target=self._run_localization_spin, args=(go_home_after,), daemon=True).start()
-        return True, "Auto-lokalisasi global dimulai. Pastikan area sekitar robot bebas hambatan 40 cm."
-
-    def _run_localization_spin(self, go_home_after):
-        twist = Twist()
-        twist.angular.z = 0.35
-        stop_twist = Twist()
-
-        start_t = time.time()
-        converged = False
-        while rclpy.ok() and (time.time() - start_t) < 25.0:
+    def _monitor_localization(self, go_home):
+        deadline = time.monotonic() + 30.0
+        stable_count = 0
+        while rclpy.ok() and time.monotonic() < deadline:
             with self.lock:
                 if not self.localizing_active:
-                    self.cmd_vel_pub.publish(stop_twist)
                     return
-                cov = self.amcl_xy_cov
-
-            if (time.time() - start_t) > 5.0 and cov < 0.08:
-                converged = True
+                covariance = self.amcl_xy_cov
+            stable_count = stable_count + 1 if covariance < 0.08 else 0
+            if stable_count >= 5:
                 break
-
-            self.cmd_vel_pub.publish(twist)
-            time.sleep(0.2)
-
-        for _ in range(5):
-            self.cmd_vel_pub.publish(stop_twist)
-            time.sleep(0.05)
-
+            time.sleep(0.5)
         with self.lock:
             self.localizing_active = False
-            final_cov = self.amcl_xy_cov
-
-        if converged:
-            self.get_logger().info(f'Auto-lokalisasi konvergen (cov={final_cov}).')
-            if go_home_after:
-                self.navigate_to_room('Home', source='ADMIN')
+            covariance = self.amcl_xy_cov
+        if stable_count >= 5:
+            if go_home:
+                self.navigate_to_room("Home", source="ADMIN")
             else:
                 with self.lock:
                     self.nav_status.update({
-                        'state': 'IDLE',
-                        'message': f'Posisi terkunci otomatis (kovariansi={final_cov} m²).'
+                        "state": "IDLE",
+                        "message": f"Estimasi posisi stabil (kovariansi = {covariance} m²).",
                     })
         else:
             with self.lock:
                 self.nav_status.update({
-                    'state': 'ABORTED',
-                    'message': f'Lokalisasi belum konvergen (cov={final_cov}). Coba di area dengan fitur pintu jelas.'
+                    "state": "ABORTED",
+                    "message": f"Lokalisasi belum konvergen (kovariansi = {covariance} m²).",
                 })
 
-    def navigate_to_room(self, room_id, source='ADMIN'):
+    def navigate_to_room(self, room_id, source="ADMIN"):
+        if not isinstance(room_id, str) or not ROOM_ID_RE.fullmatch(room_id):
+            return False, "ID tujuan tidak valid."
         with self.lock:
-            if source == 'CLIENT' and self.client_locked:
-                return False, "Panel Client sedang dikunci oleh Admin untuk mode pengujian/pemeliharaan."
-            if self.localizing_active:
-                return False, "Robot sedang melakukan kalibrasi posisi otomatis. Mohon tunggu."
-            if room_id not in self.waypoints:
-                return False, f"Tujuan {room_id} tidak ditemukan."
-            room = self.waypoints[room_id]
-            if not room.get('calibrated', False):
-                return False, f"{room['label']} belum dikalibrasi posisinya."
-
+            if source == "CLIENT" and self.client_locked:
+                return False, "Panel operator sedang dikunci oleh Administrator."
+            if self.localizing_active or self.goal_pending or self.active_goal_handle:
+                return False, "Robot sedang menjalankan tugas aktif."
+            room = self.waypoints.get(room_id)
+            if not room:
+                return False, "Tujuan tidak ditemukan."
+            if not room.get("calibrated", False):
+                return False, f"{room.get('label', room_id)} belum dikalibrasi."
+            room = dict(room)
+            self.goal_pending = True
         if not self.nav_client.wait_for_server(timeout_sec=2.0):
-            return False, "Sistem navigasi Nav2 (/navigate_to_pose) belum aktif."
-
-        goal_msg = NavigateToPose.Goal()
-        goal_msg.pose = PoseStamped()
-        goal_msg.pose.header.frame_id = 'map'
-        goal_msg.pose.header.stamp = self.get_clock().now().to_msg()
-        goal_msg.pose.pose.position.x = float(room['x'])
-        goal_msg.pose.pose.position.y = float(room['y'])
-        goal_msg.pose.pose.position.z = 0.0
-        goal_msg.pose.pose.orientation.z = float(room['qz'])
-        goal_msg.pose.pose.orientation.w = float(room['qw'])
-
-        with self.lock:
-            self.nav_status = {
-                'state': 'SENDING',
-                'target_room': room['label'],
-                'distance_remaining': 0.0,
-                'message': f"Mengirim perintah menuju {room['label']}..."
-            }
-
-        send_future = self.nav_client.send_goal_async(goal_msg, feedback_callback=self._feedback_cb)
-        send_future.add_done_callback(lambda fut: self._goal_response_cb(fut, room['label']))
-        return True, f"Navigasi menuju {room['label']} dimulai."
-
-    def _goal_response_cb(self, future, room_label):
-        goal_handle = future.result()
-        if not goal_handle.accepted:
             with self.lock:
-                self.nav_status.update({'state': 'REJECTED', 'message': f"Perintah ke {room_label} ditolak oleh Nav2."})
-            return
-
-        with self.lock:
-            self.active_goal_handle = goal_handle
-            self.nav_status.update({'state': 'NAVIGATING', 'message': f"Robot sedang bergerak menuju {room_label}..."})
-
-        result_future = goal_handle.get_result_async()
-        result_future.add_done_callback(lambda fut: self._result_cb(fut, room_label))
-
-    def _feedback_cb(self, feedback_msg):
-        dist = feedback_msg.feedback.distance_remaining
-        with self.lock:
-            self.nav_status['distance_remaining'] = round(float(dist), 2)
-
-    def _result_cb(self, future, room_label):
-        status = future.result().status
-        with self.lock:
-            self.active_goal_handle = None
-            if status == 4:
-                self.nav_status.update({
-                    'state': 'ARRIVED',
-                    'distance_remaining': 0.0,
-                    'message': f"Robot telah tiba di depan {room_label}."
-                })
-            elif status == 5:
-                self.nav_status.update({'state': 'CANCELED', 'message': f"Perjalanan ke {room_label} dibatalkan."})
-            else:
-                self.nav_status.update({'state': 'ABORTED', 'message': f"Perjalanan ke {room_label} terhenti (kode {status})."})
-
-    def cancel_navigation(self, source='ADMIN'):
-        with self.lock:
-            if source == 'CLIENT' and self.client_locked:
-                return False, "Panel Client sedang dikunci oleh Admin."
-            was_loc = self.localizing_active
-            self.localizing_active = False
-            handle = self.active_goal_handle
-        if was_loc and source == 'ADMIN':
-            self.cmd_vel_pub.publish(Twist())
-            with self.lock:
-                self.nav_status.update({'state': 'CANCELED', 'message': 'Auto-lokalisasi dihentikan.'})
-            return True, "Auto-lokalisasi dihentikan."
-        if handle is not None:
-            handle.cancel_goal_async()
-            self.cmd_vel_pub.publish(Twist())
-            return True, "Perintah berhenti darurat dikirim ke robot."
-        return False, "Tidak ada perjalanan aktif saat ini."
-
-    def shutdown_jetson(self):
-        self.cancel_navigation(source='ADMIN')
-        for _ in range(3):
-            self.cmd_vel_pub.publish(Twist())
-            time.sleep(0.05)
-
+                self.goal_pending = False
+            return False, "Sistem navigasi Nav2 belum aktif."
+        goal = NavigateToPose.Goal()
+        goal.pose = PoseStamped()
+        goal.pose.header.frame_id = "map"
+        goal.pose.header.stamp = self.get_clock().now().to_msg()
+        goal.pose.pose.position.x = float(room["x"])
+        goal.pose.pose.position.y = float(room["y"])
+        goal.pose.pose.orientation.z = float(room["qz"])
+        goal.pose.pose.orientation.w = float(room["qw"])
         with self.lock:
             self.nav_status.update({
-                'state': 'SHUTTING_DOWN',
-                'message': 'Mematikan NVIDIA Jetson Xavier NX... Tunggu LED mati total sebelum memutus baterai.'
+                "state": "SENDING", "target_room": room.get("label", room_id),
+                "distance_remaining": 0.0,
+                "message": f"Mengirim tujuan {room.get('label', room_id)} ke Nav2...",
+            })
+        future = self.nav_client.send_goal_async(goal, feedback_callback=self._feedback_cb)
+        future.add_done_callback(lambda result: self._goal_response_cb(result, room.get("label", room_id)))
+        return True, f"Perintah navigasi menuju {room.get('label', room_id)} dikirim."
+
+    def _goal_response_cb(self, future, label):
+        try:
+            handle = future.result()
+        except Exception as exc:
+            with self.lock:
+                self.goal_pending = False
+                self.nav_status.update({"state": "ABORTED", "message": f"Gagal mengirim goal: {exc}"})
+            self.get_logger().error(f"Nav2 goal response error: {exc}")
+            return
+        with self.lock:
+            self.goal_pending = False
+            if not handle.accepted:
+                self.nav_status.update({"state": "REJECTED", "message": f"Nav2 menolak tujuan {label}."})
+                return
+            self.active_goal_handle = handle
+            self.nav_status.update({"state": "NAVIGATING", "message": f"Robot sedang bergerak menuju {label}."})
+        handle.get_result_async().add_done_callback(lambda result: self._result_cb(result, label))
+
+    def _feedback_cb(self, message):
+        with self.lock:
+            self.nav_status["distance_remaining"] = round(
+                float(message.feedback.distance_remaining), 2
+            )
+
+    def _result_cb(self, future, label):
+        try:
+            status = future.result().status
+        except Exception as exc:
+            self.get_logger().error(f"Nav2 result error: {exc}")
+            status = GoalStatus.STATUS_ABORTED
+        with self.lock:
+            self.active_goal_handle = None
+            if status == GoalStatus.STATUS_SUCCEEDED:
+                state, message = "ARRIVED", f"Robot telah tiba di {label}."
+            elif status == GoalStatus.STATUS_CANCELED:
+                state, message = "CANCELED", f"Perjalanan ke {label} dibatalkan."
+            else:
+                state, message = "ABORTED", f"Perjalanan ke {label} terhenti."
+            self.nav_status.update({"state": state, "message": message, "distance_remaining": 0.0})
+
+    def cancel_navigation(self, source="ADMIN"):
+        with self.lock:
+            if source == "CLIENT" and self.client_locked:
+                return False, "Panel operator sedang dikunci oleh Administrator."
+            was_localizing = self.localizing_active
+            self.localizing_active = False
+            handle = self.active_goal_handle
+        if handle:
+            handle.cancel_goal_async()
+            return True, "Perintah berhenti dikirim ke Nav2."
+        if was_localizing:
+            with self.lock:
+                self.nav_status.update({"state": "CANCELED", "message": "Lokalisasi dihentikan."})
+            return True, "Lokalisasi dihentikan."
+        return False, "Tidak ada pergerakan aktif."
+
+    def shutdown_jetson(self):
+        self.cancel_navigation(source="ADMIN")
+        with self.lock:
+            self.nav_status.update({
+                "state": "SHUTTING_DOWN",
+                "message": "Mematikan NVIDIA Jetson Xavier NX...",
             })
 
-        def _do_poweroff():
-            time.sleep(1.5)
-            subprocess.Popen(['sudo', '/bin/systemctl', 'poweroff'])
+        def poweroff():
+            time.sleep(1.0)
+            subprocess.Popen(["sudo", "/bin/systemctl", "poweroff"], close_fds=True)
 
-        threading.Thread(target=_do_poweroff, daemon=True).start()
-        return True, "Perintah shutdown diterima. Tunggu 10-15 detik hingga LED board Jetson padam total."
+        threading.Thread(target=poweroff, daemon=True).start()
+        return True, "Shutdown dimulai. Tunggu LED board mati total sebelum memutus daya."
 
 
-# ==============================================================================
-# 3. ANTARMUKA CLIENT (OPERASIONAL STAF MEDIS / RUANGAN)
-# ==============================================================================
-CLIENT_HTML = """<!DOCTYPE html>
+LOGIN_HTML = """<!doctype html>
 <html lang="id">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>RAMABOT V3 — Layanan Pengantaran Ruangan</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RAMABOT V3 — Autentikasi Sistem</title>
 <style>
-  body { font-family: system-ui, -apple-system, sans-serif; background: #f1f5f9; color: #0f172a; margin: 0; padding: 16px; }
-  .container { max-width: 760px; margin: auto; }
-  .header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 16px; }
-  .header h1 { font-size: 1.35rem; margin: 0; color: #0369a1; }
-  .header .sub { font-size: 0.86rem; color: #475569; margin-top: 2px; }
-  .admin-link { text-decoration: none; font-size: 0.82rem; font-weight: 600; color: #475569; background: #e2e8f0; padding: 7px 12px; border-radius: 8px; }
-  .admin-link:hover { background: #cbd5e1; color: #0f172a; }
-  .lock-banner { display: none; background: #fef3c7; border: 1px solid #f59e0b; color: #92400e; padding: 12px 14px; border-radius: 10px; margin-bottom: 14px; font-weight: 600; font-size: 0.9rem; }
-  .status-card { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 12px; padding: 16px; margin-bottom: 18px; box-shadow: 0 2px 8px rgba(15,23,42,0.05); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
-  .badge { display: inline-block; padding: 4px 10px; border-radius: 6px; font-weight: 700; font-size: 0.82rem; background: #0284c7; color: #fff; margin-right: 6px; }
-  .badge.arrived { background: #059669; }
-  .badge.navigating { background: #d97706; }
-  .badge.error { background: #dc2626; }
-  .meta { font-size: 0.88rem; color: #475569; margin-top: 6px; }
-  .btn-stop { background: #dc2626; color: #fff; border: none; border-radius: 8px; padding: 11px 16px; font-weight: 700; font-size: 0.92rem; cursor: pointer; }
-  .btn-stop:disabled { background: #94a3b8; cursor: not-allowed; }
-  .section-title { font-size: 0.95rem; font-weight: 700; color: #334155; margin: 0 0 10px 0; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
-  .room-btn { background: #ffffff; border: 2px solid #cbd5e1; border-radius: 12px; padding: 18px 14px; text-align: left; cursor: pointer; transition: all 0.15s ease; box-shadow: 0 1px 4px rgba(15,23,42,0.04); }
-  .room-btn:hover:not(:disabled) { border-color: #0284c7; background: #f0f9ff; transform: translateY(-1px); }
-  .room-btn.home-btn { border-color: #f59e0b; background: #fffbeb; }
-  .room-btn.home-btn:hover:not(:disabled) { background: #fef3c7; }
-  .room-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-  .room-name { font-size: 1.1rem; font-weight: 700; color: #0f172a; display: block; margin-bottom: 4px; }
-  .room-desc { font-size: 0.82rem; color: #64748b; }
-  .ext-slot { margin-top: 18px; }
+  :root{--bg:#0b1120;--card:#111827;--border:#1f2937;--accent:#0284c7;--accent-hover:#0369a1;--text:#f8fafc;--muted:#94a3b8;--danger:#f87171}
+  *{box-sizing:border-box}
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:radial-gradient(circle at top,#172554 0%,var(--bg) 55%);color:var(--text);margin:0;min-height:100vh;display:grid;place-items:center;padding:20px}
+  main{width:100%;max-width:410px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:28px;box-shadow:0 20px 45px rgba(0,0,0,.45)}
+  .brand{display:flex;align-items:center;gap:12px;margin-bottom:18px}
+  .logo{width:42px;height:42px;border-radius:10px;background:linear-gradient(135deg,#0ea5e9,#0369a1);display:grid;place-items:center;font-weight:800;font-size:1.1rem;letter-spacing:.5px}
+  h1{font-size:1.25rem;margin:0}
+  .subtitle{font-size:.82rem;color:var(--muted);margin:2px 0 0}
+  label{display:block;font-size:.82rem;font-weight:600;color:#cbd5e1;margin:14px 0 6px}
+  .pw-wrap{position:relative}
+  input{width:100%;padding:12px 14px;border-radius:10px;border:1px solid #334155;background:#0f172a;color:#fff;font-size:.95rem;outline:none;transition:border-color .15s}
+  input:focus{border-color:#38bdf8}
+  .toggle-pw{position:absolute;right:10px;top:50%;transform:translateY(-50%);background:none;border:0;color:var(--muted);font-size:.78rem;font-weight:600;cursor:pointer;padding:4px 6px}
+  button[type=submit]{width:100%;margin-top:20px;padding:13px;border:0;border-radius:10px;background:var(--accent);color:#fff;font-weight:700;font-size:.95rem;cursor:pointer;transition:background .15s}
+  button[type=submit]:hover{background:var(--accent-hover)}
+  #error{color:var(--danger);font-size:.84rem;min-height:1.3em;margin:12px 0 0;text-align:center}
+  .foot{margin-top:18px;padding-top:14px;border-top:1px solid var(--border);font-size:.76rem;color:var(--muted);text-align:center;line-height:1.4}
 </style>
 </head>
 <body>
-<div class="container">
-  <div class="header">
+<main>
+  <div class="brand">
+    <div class="logo">R3</div>
     <div>
-      <h1>RAMABOT V3 — Panel Layanan Ruangan</h1>
-      <div class="sub">Lantai 3 Gedung Magister Terapan Polines</div>
+      <h1>RAMABOT V3</h1>
+      <p class="subtitle">Autonomous Medical Assistant Navigation</p>
     </div>
-    <a href="/admin" class="admin-link">Admin Panel</a>
   </div>
-
-  <div class="lock-banner" id="lock-banner">
-    Kendali Client sedang dinonaktifkan sementara oleh Administrator (Mode Pengujian / Pemeliharaan).
-  </div>
-
-  <div class="status-card">
-    <div>
-      <div><span class="badge" id="st-badge">IDLE</span> <strong id="st-msg">Menghubungkan ke robot...</strong></div>
-      <div class="meta">Tujuan Aktif: <strong id="st-target">-</strong> | Perkiraan Sisa Jarak: <strong id="st-dist">0.0</strong> meter</div>
+  <form id="login">
+    <label for="username">Nama Pengguna (Operator / Admin)</label>
+    <input id="username" autocomplete="username" placeholder="Masukkan username" required>
+    <label for="password">Kata Sandi</label>
+    <div class="pw-wrap">
+      <input id="password" type="password" autocomplete="current-password" placeholder="Minimal 12 karakter" required>
+      <button type="button" class="toggle-pw" id="togglePw">Tampil</button>
     </div>
-    <button class="btn-stop" id="btn-stop" onclick="stopRobot()">Hentikan Robot</button>
-  </div>
-
-  <div class="section-title">Pilih Tujuan Pengantaran / Pemanggilan Robot:</div>
-  <div class="grid" id="client-grid"></div>
-
-  <!-- Slot integrasi modul tambahan di masa depan (mis. status sensor medis) -->
-  <div class="ext-slot" id="client-extension-slot"></div>
-</div>
-
-<script>
-async function refreshClient() {
-  try {
-    const res = await fetch('/api/client/state');
-    const data = await res.json();
-    const st = data.status;
-
-    const badge = document.getElementById('st-badge');
-    badge.innerText = st.state;
-    badge.className = 'badge ' + (
-      st.state === 'ARRIVED' ? 'arrived' :
-      (st.state === 'NAVIGATING' || st.state === 'SENDING' || st.state === 'LOCALIZING') ? 'navigating' :
-      (st.state === 'ABORTED' || st.state === 'REJECTED') ? 'error' : ''
-    );
-
-    document.getElementById('st-msg').innerText = st.message;
-    document.getElementById('st-target').innerText = st.target_room;
-    document.getElementById('st-dist').innerText = st.distance_remaining;
-
-    const locked = Boolean(data.client_locked);
-    document.getElementById('lock-banner').style.display = locked ? 'block' : 'none';
-    document.getElementById('btn-stop').disabled = locked;
-
-    const grid = document.getElementById('client-grid');
-    if (grid.children.length === 0) {
-      for (const [id, r] of Object.entries(data.rooms)) {
-        const isHome = (id === 'Home');
-        const btn = document.createElement('button');
-        btn.className = isHome ? 'room-btn home-btn' : 'room-btn';
-        btn.id = `cbtn-${id}`;
-        btn.onclick = () => dispatchRobot(id);
-        btn.innerHTML = `
-          <span class="room-name" id="cname-${id}">${r.label}</span>
-          <span class="room-desc">${isHome ? 'Kembalikan robot ke pangkalan awal' : 'Panggil / kirim robot ke depan pintu'}</span>
-        `;
-        grid.appendChild(btn);
-      }
-    }
-
-    for (const [id, r] of Object.entries(data.rooms)) {
-      document.getElementById(`cname-${id}`).innerText = r.label;
-      document.getElementById(`cbtn-${id}`).disabled = locked || !r.calibrated;
-    }
-  } catch (e) {
-    document.getElementById('st-badge').innerText = 'OFFLINE';
-    document.getElementById('st-badge').className = 'badge error';
-    document.getElementById('st-msg').innerText = 'Koneksi ke robot terputus.';
-  }
-}
-
-async function dispatchRobot(roomId) {
-  const res = await fetch('/api/client/navigate', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({room_id: roomId})
-  });
-  const out = await res.json();
-  if (!out.ok) alert(out.message);
-  refreshClient();
-}
-
-async function stopRobot() {
-  const res = await fetch('/api/client/cancel', {method: 'POST'});
-  const out = await res.json();
-  if (!out.ok) alert(out.message);
-  refreshClient();
-}
-
-setInterval(refreshClient, 1000);
-refreshClient();
-</script>
-</body>
-</html>
-"""
-
-
-# ==============================================================================
-# 4. ANTARMUKA LOGIN & ADMIN CONSOLE (TERPROTEKSI)
-# ==============================================================================
-LOGIN_HTML = """<!DOCTYPE html>
-<html lang="id">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Login Admin — RAMABOT V3</title>
-<style>
-  body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 16px; }
-  .login-card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 24px; width: 100%; max-width: 360px; box-shadow: 0 10px 25px rgba(0,0,0,0.4); }
-  h2 { margin: 0 0 6px 0; color: #38bdf8; font-size: 1.3rem; }
-  p { margin: 0 0 18px 0; color: #94a3b8; font-size: 0.85rem; }
-  label { display: block; font-size: 0.82rem; color: #cbd5e1; margin-bottom: 4px; }
-  input { width: 100%; box-sizing: border-box; padding: 10px; margin-bottom: 14px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #fff; font-size: 0.95rem; }
-  button { width: 100%; padding: 10px; border: none; border-radius: 6px; background: #0284c7; color: #fff; font-weight: 700; font-size: 0.95rem; cursor: pointer; }
-  button:hover { background: #0369a1; }
-  .back { display: block; text-align: center; margin-top: 12px; font-size: 0.83rem; color: #94a3b8; text-decoration: none; }
-  .back:hover { color: #e2e8f0; }
-  .err { color: #fca5a5; background: #7f1d1d; border: 1px solid #ef4444; padding: 8px 10px; border-radius: 6px; font-size: 0.83rem; margin-bottom: 12px; display: none; }
-</style>
-</head>
-<body>
-<div class="login-card">
-  <h2>Login Administrator</h2>
-  <p>Autentikasi khusus peneliti/operator untuk kalibrasi peta, kunci sistem, dan kontrol daya Jetson.</p>
-  <div class="err" id="err-box"></div>
-  <form onsubmit="doLogin(event)">
-    <label for="user">Username</label>
-    <input type="text" id="user" autocomplete="username" required>
-    <label for="pass">Password</label>
-    <input type="password" id="pass" autocomplete="current-password" required>
-    <button type="submit">Masuk ke Admin Console</button>
+    <button type="submit">Masuk ke Sistem</button>
   </form>
-  <a href="/" class="back">&larr; Kembali ke Panel Client</a>
-</div>
+  <p id="error" role="status"></p>
+  <div class="foot">Lantai 3 Gedung Magister Terapan Polines<br>Antarmuka kendali operasional lokal terenkripsi.</div>
+</main>
 <script>
-async function doLogin(e) {
-  e.preventDefault();
-  const errBox = document.getElementById('err-box');
-  errBox.style.display = 'none';
-  const res = await fetch('/api/admin/login', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({
-      username: document.getElementById('user').value,
-      password: document.getElementById('pass').value
-    })
-  });
-  const out = await res.json();
-  if (out.ok) {
-    window.location.href = '/admin';
-  } else {
-    errBox.innerText = out.message;
-    errBox.style.display = 'block';
-  }
-}
+const pwInput=document.getElementById('password'),toggleBtn=document.getElementById('togglePw');
+toggleBtn.addEventListener('click',()=>{const show=pwInput.type==='password';pwInput.type=show?'text':'password';toggleBtn.textContent=show?'Sembunyi':'Tampil';});
+document.getElementById('login').addEventListener('submit',async e=>{
+  e.preventDefault();const error=document.getElementById('error');error.textContent='';
+  try{
+    const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({username:document.getElementById('username').value,password:pwInput.value})});
+    const d=await r.json();if(!r.ok)throw Error(d.message||'Login gagal');
+    location.href=d.role==='admin'?'/admin':'/';
+  }catch(x){error.textContent=x.message;}
+});
 </script>
 </body>
-</html>
-"""
+</html>"""
 
-
-ADMIN_HTML = """<!DOCTYPE html>
+CLIENT_HTML = """<!doctype html>
 <html lang="id">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Admin Console — RAMABOT V3 Nav2</title>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RAMABOT V3 — Panel Layanan Ruangan</title>
 <style>
-  body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 16px; }
-  .container { max-width: 860px; margin: auto; }
-  .topbar { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; margin-bottom: 14px; flex-wrap: wrap; }
-  h1 { font-size: 1.35rem; margin: 0 0 4px 0; color: #38bdf8; }
-  .sub { font-size: 0.86rem; color: #94a3b8; }
-  .nav-links { display: flex; gap: 8px; }
-  .nav-links a { text-decoration: none; background: #1e293b; border: 1px solid #334155; color: #e2e8f0; padding: 7px 12px; border-radius: 6px; font-size: 0.85rem; font-weight: 600; }
-  .panel { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 14px; margin-bottom: 16px; }
-  .status-box { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
-  .badge { padding: 4px 10px; border-radius: 6px; font-weight: 700; font-size: 0.85rem; background: #0284c7; }
-  .telemetry { font-size: 0.84rem; color: #cbd5e1; margin-top: 8px; line-height: 1.5; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
-  .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 14px; }
-  .card.home-card { border: 1px solid #f59e0b; }
-  .card h3 { margin: 0 0 6px 0; font-size: 1.05rem; }
-  .coords { font-family: monospace; font-size: 0.82rem; color: #cbd5e1; margin-bottom: 10px; }
-  input { width: 100%; box-sizing: border-box; padding: 6px 8px; margin-bottom: 8px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #fff; }
-  button { cursor: pointer; border: none; border-radius: 6px; padding: 8px 12px; font-weight: 600; font-size: 0.86rem; }
-  .btn-go { background: #10b981; color: #052e16; width: 100%; margin-bottom: 6px; }
-  .btn-home { background: #f59e0b; color: #451a03; width: 100%; margin-bottom: 6px; }
-  .btn-loc { background: #8b5cf6; color: #fff; }
-  .btn-lock { background: #0ea5e9; color: #082f49; }
-  .btn-lock.locked { background: #f59e0b; color: #451a03; }
-  .btn-go:disabled, .btn-home:disabled { background: #475569; color: #94a3b8; cursor: not-allowed; }
-  .btn-save { background: #3b82f6; color: #fff; width: 100%; }
-  .btn-stop { background: #ef4444; color: #fff; }
-  .btn-power { background: #7f1d1d; border: 1px solid #ef4444; color: #fecaca; }
-  .btn-logout { background: #334155; color: #e2e8f0; }
-  .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  :root{--bg:#f8fafc;--card:#ffffff;--border:#e2e8f0;--primary:#0284c7;--primary-dark:#0369a1;--amber:#d97706;--danger:#dc2626;--ok:#059669;--text:#0f172a;--muted:#64748b}
+  *{box-sizing:border-box}
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);margin:0;padding:16px}
+  main{max-width:820px;margin:auto}
+  header{display:flex;justify-content:space-between;align-items:center;gap:12px;background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px 18px;margin-bottom:14px;box-shadow:0 1px 3px rgba(15,23,42,.04)}
+  .title-group h1{font-size:1.15rem;margin:0;color:var(--primary-dark)}
+  .title-group small{color:var(--muted);font-size:.8rem}
+  .btn-out{background:#f1f5f9;color:#334155;border:1px solid #cbd5e1;padding:9px 14px;border-radius:9px;font-weight:600;cursor:pointer}
+  .lock-alert{display:none;background:#fef3c7;border:1px solid #f59e0b;color:#92400e;padding:12px 16px;border-radius:12px;margin-bottom:14px;font-size:.88rem;font-weight:600}
+  .status-card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:18px;margin-bottom:18px;display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;box-shadow:0 2px 6px rgba(15,23,42,.04)}
+  .pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;font-size:.76rem;font-weight:700;background:#e0f2fe;color:#0369a1;margin-bottom:6px}
+  .pill.nav{background:#fef3c7;color:#b45309}
+  .pill.arr{background:#d1fae5;color:#047857}
+  .pill.err{background:#fee2e2;color:#b91c1c}
+  .dot{width:8px;height:8px;border-radius:50%;background:currentColor}
+  #message{margin:4px 0 8px;font-size:1rem;font-weight:600}
+  .meta{font-size:.84rem;color:var(--muted)}
+  .btn-stop{background:var(--danger);color:#fff;border:0;border-radius:10px;padding:13px 18px;font-weight:700;font-size:.9rem;cursor:pointer;min-width:130px}
+  .btn-stop:disabled{opacity:.45;cursor:not-allowed}
+  h2{font-size:.95rem;color:#334155;margin:0 0 10px 2px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px}
+  .room{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px;display:flex;flex-direction:column;justify-content:space-between;gap:12px;box-shadow:0 1px 3px rgba(15,23,42,.03);transition:border-color .15s}
+  .room:hover{border-color:#7dd3fc}
+  .room.home{border-left:4px solid var(--amber)}
+  .room h3{margin:0;font-size:1.05rem}
+  .room p{margin:4px 0 0;font-size:.8rem;color:var(--muted)}
+  .btn-go{width:100%;padding:12px;border:0;border-radius:9px;background:var(--primary);color:#fff;font-weight:700;font-size:.88rem;cursor:pointer}
+  .room.home .btn-go{background:var(--amber)}
+  .btn-go:disabled{background:#94a3b8;cursor:not-allowed}
+  #notice{font-size:.85rem;color:var(--primary-dark);min-height:1.3em;margin-top:12px;font-weight:600}
 </style>
 </head>
 <body>
-<div class="container">
-  <div class="topbar">
+<main>
+  <header>
+    <div class="title-group">
+      <h1>RAMABOT V3 — Panel Layanan Ruangan</h1>
+      <small>Antarmuka operasional pengantaran · Bukan alat diagnosis medis</small>
+    </div>
+    <button class="btn-out" onclick="logout()">Keluar</button>
+  </header>
+
+  <div class="lock-alert" id="lockAlert">Panel Operator sedang dikunci sementara oleh Administrator untuk pengujian/pemeliharaan.</div>
+
+  <section class="status-card">
     <div>
-      <h1>RAMABOT V3 — Admin Console</h1>
-      <div class="sub">Kalibrasi Waypoint, Kontrol AMCL, Kunci Pengujian & Daya Jetson Xavier NX</div>
+      <div class="pill" id="pill"><span class="dot"></span><span id="state">MEMUAT</span></div>
+      <div id="message">Menghubungkan ke sistem navigasi...</div>
+      <div class="meta">Tujuan Aktif: <strong id="target">-</strong> · Estimasi Sisa Jarak: <strong id="distance">0.0</strong> m</div>
     </div>
-    <div class="nav-links">
-      <a href="/">Lihat Panel Client</a>
-      <button class="btn-logout" onclick="logout()">Keluar</button>
-    </div>
-  </div>
+    <button class="btn-stop" id="stop" onclick="cancelMove()">Hentikan Robot</button>
+  </section>
 
-  <div class="panel status-box">
-    <div>
-      <div><span class="badge" id="st-state">IDLE</span> <strong id="st-msg">Memuat status...</strong></div>
-      <div class="telemetry">
-        Sisa Jarak: <strong id="st-dist">0.0</strong> m | Pose AMCL: <span id="st-pose">-</span><br>
-        Jetson Health: RAM <strong id="st-ram">-</strong> | Suhu <strong id="st-temp">-</strong> | Akses Client: <strong id="st-lock">-</strong>
-      </div>
-    </div>
-    <div class="actions">
-      <button class="btn-lock" id="btn-lock" onclick="toggleClientLock()">Kunci Panel Client</button>
-      <button class="btn-loc" onclick="autoLocalize()">Auto-Lokalisasi & Home</button>
-      <button class="btn-stop" onclick="cancelNav()">Hentikan</button>
-      <button class="btn-power" onclick="shutdownJetson()">Matikan Jetson</button>
-    </div>
-  </div>
-
-  <div class="grid" id="room-grid"></div>
-</div>
-
+  <h2>Pilih Tujuan Pengantaran</h2>
+  <section class="grid" id="rooms"></section>
+  <p id="notice" role="status"></p>
+</main>
 <script>
-let currentClientLocked = false;
+const roomsEl=document.getElementById('rooms'),pillEl=document.getElementById('pill'),stateEl=document.getElementById('state');
+const msgEl=document.getElementById('message'),targetEl=document.getElementById('target'),distEl=document.getElementById('distance');
+const stopEl=document.getElementById('stop'),noticeEl=document.getElementById('notice'),lockEl=document.getElementById('lockAlert');
 
-async function authFetch(url, options = {}) {
-  const res = await fetch(url, options);
-  if (res.status === 401) {
-    window.location.href = '/login';
-    throw new Error('Unauthorized');
-  }
-  return res;
+async function request(url,options={}){
+  const r=await fetch(url,options);
+  if(r.status===401){location.href='/login';throw Error('Sesi berakhir');}
+  return r.json();
 }
 
-async function fetchState() {
-  try {
-    const res = await authFetch('/api/admin/state');
-    const data = await res.json();
-    document.getElementById('st-state').innerText = data.status.state;
-    document.getElementById('st-msg').innerText = data.status.message;
-    document.getElementById('st-dist').innerText = data.status.distance_remaining;
-    document.getElementById('st-pose').innerText = data.pose.valid
-      ? `x=${data.pose.x}, y=${data.pose.y}, yaw=${data.pose.yaw_deg}° (cov=${data.pose.cov})`
-      : 'TF belum siap';
-    document.getElementById('st-ram').innerText = data.health.ram;
-    document.getElementById('st-temp').innerText = data.health.temp;
+async function refresh(){
+  try{
+    const d=await request('/api/client/state');
+    const st=d.status.state;
+    stateEl.textContent=st;
+    pillEl.className='pill '+(st==='ARRIVED'?'arr':(st==='NAVIGATING'||st==='SENDING'||st==='LOCALIZING')?'nav':(st==='ABORTED'||st==='REJECTED')?'err':'');
+    msgEl.textContent=d.status.message;
+    targetEl.textContent=d.status.target_room;
+    distEl.textContent=d.status.distance_remaining;
+    lockEl.style.display=d.client_locked?'block':'none';
+    stopEl.disabled=d.client_locked;
 
-    currentClientLocked = Boolean(data.client_locked);
-    const lockBtn = document.getElementById('btn-lock');
-    document.getElementById('st-lock').innerText = currentClientLocked ? 'TERKUNCI (Mode Pengujian)' : 'TERBUKA';
-    lockBtn.innerText = currentClientLocked ? 'Buka Kunci Client' : 'Kunci Panel Client';
-    lockBtn.className = currentClientLocked ? 'btn-lock locked' : 'btn-lock';
-
-    const grid = document.getElementById('room-grid');
-    if (grid.children.length === 0) {
-      for (const [id, r] of Object.entries(data.rooms)) {
-        const isHome = (id === 'Home');
-        const card = document.createElement('div');
-        card.className = isHome ? 'card home-card' : 'card';
-        card.innerHTML = `
-          <h3 id="title-${id}">${r.label}</h3>
-          <div class="coords" id="coord-${id}"></div>
-          <input type="text" id="label-${id}" value="${r.label}" placeholder="Nama label titik">
-          <button class="${isHome ? 'btn-home' : 'btn-go'}" id="go-${id}" onclick="goRoom('${id}')">
-            ${isHome ? 'Kembali ke Homing Base' : 'Uji Kirim ke Depan Pintu'}
-          </button>
-          <button class="btn-save" onclick="saveRoom('${id}')">Kalibrasi & Simpan Posisi Saat Ini</button>
-        `;
-        grid.appendChild(card);
+    if(roomsEl.children.length===0){
+      for(const [id,room] of Object.entries(d.rooms)){
+        const isHome=id==='Home';
+        const card=document.createElement('article');
+        card.className=isHome?'room home':'room';
+        card.innerHTML=`<div><h3></h3><p>${isHome?'Kembalikan robot ke pangkalan awal':'Kirim robot ke depan pintu ruangan'}</p></div><button class="btn-go">${isHome?'Kembali ke Base':'Kirim ke Ruangan'}</button>`;
+        card.querySelector('h3').textContent=room.label;
+        const btn=card.querySelector('button');
+        btn.disabled=!room.calibrated||d.client_locked;
+        btn.addEventListener('click',()=>navigate(id));
+        roomsEl.append(card);
+      }
+    }else{
+      let i=0;
+      for(const room of Object.values(d.rooms)){
+        const c=roomsEl.children[i++];
+        c.querySelector('h3').textContent=room.label;
+        c.querySelector('button').disabled=!room.calibrated||d.client_locked;
       }
     }
-    for (const [id, r] of Object.entries(data.rooms)) {
-      document.getElementById(`title-${id}`).innerText = r.label;
-      document.getElementById(`coord-${id}`).innerText = r.calibrated
-        ? `x=${r.x}, y=${r.y} (qz=${r.qz}, qw=${r.qw})`
-        : 'Status: Belum dikalibrasi';
-      document.getElementById(`go-${id}`).disabled = !r.calibrated;
-    }
-  } catch (e) {
-    if (e.message !== 'Unauthorized') {
-      document.getElementById('st-state').innerText = 'OFFLINE';
-      document.getElementById('st-msg').innerText = 'Koneksi ke Jetson terputus (Sistem mati / reboot).';
-    }
-  }
+  }catch(e){noticeEl.textContent=e.message;}
 }
 
-async function toggleClientLock() {
-  const res = await authFetch('/api/admin/toggle_lock', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({locked: !currentClientLocked})
-  });
-  const out = await res.json();
-  if (!out.ok) alert(out.message);
-  fetchState();
+async function navigate(room_id){
+  const d=await request('/api/client/navigate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({room_id})});
+  noticeEl.textContent=d.message;refresh();
 }
-
-async function autoLocalize() {
-  const res = await authFetch('/api/admin/auto_localize', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({go_home: true})
-  });
-  const out = await res.json();
-  if (!out.ok) alert(out.message);
-  fetchState();
+async function cancelMove(){
+  const d=await request('/api/client/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  noticeEl.textContent=d.message;refresh();
 }
-
-async function goRoom(id) {
-  const res = await authFetch('/api/admin/navigate', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({room_id: id})
-  });
-  const out = await res.json();
-  if (!out.ok) alert(out.message);
-  fetchState();
+async function logout(){
+  await request('/api/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+  location.href='/login';
 }
-
-async function saveRoom(id) {
-  const label = document.getElementById(`label-${id}`).value.trim();
-  const res = await authFetch('/api/admin/save_waypoint', {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({room_id: id, label: label})
-  });
-  const out = await res.json();
-  alert(out.message);
-  fetchState();
-}
-
-async function cancelNav() {
-  await authFetch('/api/admin/cancel', {method: 'POST'});
-  fetchState();
-}
-
-async function shutdownJetson() {
-  if (!confirm('Yakin ingin mematikan (shutdown) NVIDIA Jetson Xavier NX sekarang?')) return;
-  const res = await authFetch('/api/admin/shutdown', {method: 'POST'});
-  const out = await res.json();
-  alert(out.message);
-  fetchState();
-}
-
-async function logout() {
-  await fetch('/api/admin/logout', {method: 'POST'});
-  window.location.href = '/login';
-}
-
-setInterval(fetchState, 1000);
-fetchState();
+refresh();setInterval(refresh,2000);
 </script>
 </body>
-</html>
-"""
+</html>"""
+
+ADMIN_HTML = """<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RAMABOT V3 — Admin & Telemetry Console</title>
+<style>
+  :root{--bg:#090d16;--panel:#111827;--card:#161f33;--border:#243049;--sky:#38bdf8;--blue:#0284c7;--green:#10b981;--amber:#f59e0b;--red:#ef4444;--text:#f8fafc;--muted:#94a3b8}
+  *{box-sizing:border-box}
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);margin:0;padding:16px}
+  main{max-width:980px;margin:auto}
+  header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:14px 18px;margin-bottom:14px}
+  header h1{font-size:1.18rem;margin:0;color:var(--sky)}
+  header small{color:var(--muted);font-size:.8rem}
+  .btn-out{background:#1e293b;color:#e2e8f0;border:1px solid #334155;padding:8px 14px;border-radius:8px;font-weight:600;cursor:pointer}
+  .hud{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:14px}
+  .metric{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:12px 14px}
+  .metric .k{font-size:.74rem;text-transform:uppercase;letter-spacing:.5px;color:var(--muted);margin-bottom:4px}
+  .metric .v{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.95rem;font-weight:700;color:#fff}
+  .panel{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:16px;margin-bottom:16px}
+  .status-line{font-size:.98rem;font-weight:700;margin-bottom:6px}
+  .pose-line{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.82rem;color:#cbd5e1;margin-bottom:14px}
+  .actions{display:flex;gap:8px;flex-wrap:wrap}
+  button{padding:9px 14px;border-radius:8px;border:0;font-weight:700;font-size:.84rem;cursor:pointer}
+  .btn-blue{background:var(--blue);color:#fff}
+  .btn-amber{background:var(--amber);color:#451a03}
+  .btn-purple{background:#7c3aed;color:#fff}
+  .btn-red{background:var(--red);color:#fff}
+  .btn-dark-red{background:#7f1d1d;border:1px solid var(--red);color:#fecaca}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:12px}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px}
+  .card.home{border-color:var(--amber)}
+  .card h3{margin:0 0 6px;font-size:1rem}
+  .coords{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.78rem;color:var(--muted);margin-bottom:10px}
+  input{width:100%;padding:8px 10px;margin-bottom:8px;border-radius:7px;border:1px solid #334155;background:#0b1120;color:#fff;font-size:.86rem}
+  .card-btns{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .btn-go{background:var(--green);color:#052e16}
+  .btn-go:disabled{background:#334155;color:#64748b;cursor:not-allowed}
+  #notice{font-size:.85rem;color:var(--sky);min-height:1.3em;margin-top:12px;font-weight:600}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>RAMABOT V3 — Admin &amp; Telemetry Console</h1>
+      <small id="netInfo">Memuat informasi jaringan Jetson Xavier NX...</small>
+    </div>
+    <button class="btn-out" onclick="logout()">Keluar</button>
+  </header>
+
+  <section class="hud">
+    <div class="metric"><div class="k">Status Nav2</div><div class="v" id="hudState">IDLE</div></div>
+    <div class="metric"><div class="k">Kovariansi AMCL</div><div class="v" id="hudCov">-</div></div>
+    <div class="metric"><div class="k">Memori Jetson</div><div class="v" id="hudRam">-</div></div>
+    <div class="metric"><div class="k">Suhu Board</div><div class="v" id="hudTemp">-</div></div>
+  </section>
+
+  <section class="panel">
+    <div class="status-line" id="statusMsg">Memuat status sistem...</div>
+    <div class="pose-line" id="poseLine">Pose TF (map &rarr; base_link): menunggu data...</div>
+    <div class="actions">
+      <button class="btn-blue" id="lockBtn" onclick="toggleLock()">Kunci Panel Operator</button>
+      <button class="btn-purple" onclick="localize()">Reinitialize AMCL</button>
+      <button class="btn-red" onclick="cancelMove()">Hentikan Robot</button>
+      <button class="btn-dark-red" onclick="shutdown()">Shutdown Jetson</button>
+    </div>
+  </section>
+
+  <section class="grid" id="rooms"></section>
+  <p id="notice" role="status"></p>
+</main>
+<script>
+const roomsEl=document.getElementById('rooms');let locked=false;
+async function request(url,options={}){
+  const r=await fetch(url,options);
+  if(r.status===401){location.href='/login';throw Error('Sesi berakhir');}
+  return r.json();
+}
+async function refresh(){
+  try{
+    const d=await request('/api/admin/state');
+    document.getElementById('netInfo').textContent=`Host: ${d.hostname} · IP Aktif: ${(d.health.ips||[]).join(', ')||'-'}`;
+    document.getElementById('hudState').textContent=`${d.status.state} (${d.status.distance_remaining} m)`;
+    document.getElementById('hudCov').textContent=d.pose.valid?`${d.pose.cov} m² ${d.pose.cov<0.08?'(OK)':'(TINGGI)'}`:'-';
+    document.getElementById('hudRam').textContent=d.health.ram;
+    document.getElementById('hudTemp').textContent=d.health.temp;
+    document.getElementById('statusMsg').textContent=d.status.message;
+    document.getElementById('poseLine').textContent=d.pose.valid
+      ?`Pose TF: x=${d.pose.x} m, y=${d.pose.y} m, yaw=${d.pose.yaw_deg}°, qz=${d.pose.qz}, qw=${d.pose.qw}`
+      :'Pose TF (map -> base_link) belum tersedia.';
+
+    locked=Boolean(d.client_locked);
+    const lockBtn=document.getElementById('lockBtn');
+    lockBtn.textContent=locked?'Buka Kunci Operator (Terkunci)':'Kunci Panel Operator';
+    lockBtn.className=locked?'btn-amber':'btn-blue';
+
+    if(roomsEl.children.length===0){
+      for(const [id,r] of Object.entries(d.rooms)){
+        const card=document.createElement('article');
+        card.className=id==='Home'?'card home':'card';
+        card.innerHTML=`<h3></h3><div class="coords"></div><input type="text" placeholder="Label ruangan"><div class="card-btns"><button class="btn-go">Uji Navigasi</button><button class="btn-blue">Simpan Pose</button></div>`;
+        card.querySelector('h3').textContent=r.label;
+        card.querySelector('.coords').textContent=r.calibrated?`x=${r.x}, y=${r.y} (qz=${r.qz}, qw=${r.qw})`:'Belum dikalibrasi';
+        const inp=card.querySelector('input');inp.value=r.label;
+        const [goBtn,saveBtn]=card.querySelectorAll('button');
+        goBtn.disabled=!r.calibrated;
+        goBtn.addEventListener('click',()=>navigate(id));
+        saveBtn.addEventListener('click',()=>saveWaypoint(id,inp.value));
+        roomsEl.append(card);
+      }
+    }else{
+      let i=0;
+      for(const r of Object.values(d.rooms)){
+        const c=roomsEl.children[i++];
+        c.querySelector('h3').textContent=r.label;
+        c.querySelector('.coords').textContent=r.calibrated?`x=${r.x}, y=${r.y} (qz=${r.qz}, qw=${r.qw})`:'Belum dikalibrasi';
+        c.querySelector('.btn-go').disabled=!r.calibrated;
+      }
+    }
+  }catch(e){document.getElementById('notice').textContent=e.message;}
+}
+async function post(path,body={}){
+  const d=await request(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  document.getElementById('notice').textContent=d.message||'';refresh();
+}
+function toggleLock(){post('/api/admin/toggle_lock',{locked:!locked});}
+function localize(){if(confirm('AMCL akan menyebar ulang partikel estimasi posisi. Lanjutkan?'))post('/api/admin/auto_localize',{go_home:false});}
+function navigate(room_id){post('/api/admin/navigate',{room_id});}
+function saveWaypoint(room_id,label){post('/api/admin/save_waypoint',{room_id,label});}
+function cancelMove(){post('/api/admin/cancel');}
+function shutdown(){if(confirm('Matikan daya NVIDIA Jetson Xavier NX sekarang?'))post('/api/admin/shutdown');}
+async function logout(){await request('/api/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});location.href='/login';}
+refresh();setInterval(refresh,2000);
+</script>
+</body>
+</html>"""
 
 
-# ==============================================================================
-# 5. ROUTER HTTP TERPISAH (CLIENT / ADMIN / EXTENSION)
-# ==============================================================================
-def make_handler(ros_node: RoomNavNode, auth_mgr: AuthManager):
-    class DualDashboardHandler(BaseHTTPRequestHandler):
-        def log_message(self, format, *args):
-            pass
+def make_handler(ros_node, auth_mgr, secure_cookie):
+    class DashboardHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
 
-        def _send_html(self, html_str: str, code=200):
-            raw = html_str.encode('utf-8')
-            self.send_response(code)
-            self.send_header('Content-Type', 'text/html; charset=utf-8')
-            self.send_header('Content-Length', str(len(raw)))
+        def setup(self):
+            super().setup()
+            self.connection.settimeout(10.0)
+
+        def log_message(self, fmt, *args):
+            self.server.logger.info(f"{self.client_address[0]} - {fmt % args}")
+
+        def _send(self, payload, content_type, status=200, headers=None):
+            raw = payload.encode("utf-8") if isinstance(payload, str) else payload
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "same-origin")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                "connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+            )
+            if headers:
+                for key, value in headers.items():
+                    self.send_header(key, value)
             self.end_headers()
             self.wfile.write(raw)
+            self.close_connection = True
 
-        def _send_json(self, payload, code=200, extra_headers=None):
-            raw = json.dumps(payload).encode('utf-8')
-            self.send_response(code)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('Content-Length', str(len(raw)))
-            if extra_headers:
-                for k, v in extra_headers.items():
-                    self.send_header(k, v)
-            self.end_headers()
-            self.wfile.write(raw)
+        def _json(self, data, status=200, headers=None):
+            self._send(json.dumps(data, ensure_ascii=False), "application/json; charset=utf-8", status, headers)
 
-        def _is_admin(self):
-            return auth_mgr.is_valid_admin(self.headers.get('Cookie', ''))
+        def _session(self):
+            return auth_mgr.session(self.headers.get("Cookie", ""))
+
+        def _require_role(self, roles):
+            session = self._session()
+            if not session or session["role"] not in roles:
+                self._json({"ok": False, "message": "Sesi tidak valid atau hak akses tidak mencukupi."}, 401)
+                return None
+            return session
+
+        def _read_json(self):
+            if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+                raise ValueError("Content-Type harus application/json.")
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 1 or length > MAX_REQUEST_BYTES:
+                raise ValueError("Ukuran permintaan tidak valid.")
+            data = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("Body JSON harus berupa object.")
+            return data
+
+        def _check_origin(self):
+            origin = self.headers.get("Origin")
+            if not origin:
+                return False
+            parsed = urlsplit(origin)
+            return parsed.scheme in ("http", "https") and parsed.netloc == self.headers.get("Host")
 
         def do_GET(self):
-            # --- Rute Publik / Client ---
-            if self.path == '/':
-                self._send_html(CLIENT_HTML)
-                return
-            if self.path == '/api/client/state':
-                self._send_json(ros_node.get_client_snapshot())
-                return
-            if self.path == '/login':
-                self._send_html(LOGIN_HTML)
-                return
-
-            # --- Hook Ekstensi Masa Depan ---
-            if self.path in EXTENSION_GET_HANDLERS:
-                code, payload = EXTENSION_GET_HANDLERS[self.path](ros_node, None)
-                self._send_json(payload, code=code)
-                return
-
-            # --- Rute Terproteksi Admin ---
-            if self.path == '/admin' or self.path.startswith('/api/admin/'):
-                if not self._is_admin():
-                    if self.path.startswith('/api/admin/'):
-                        self._send_json({'ok': False, 'message': 'Sesi Admin tidak valid. Silakan login.'}, code=401)
-                    else:
-                        self.send_response(302)
-                        self.send_header('Location', '/login')
-                        self.end_headers()
-                    return
-
-                if self.path == '/admin':
-                    self._send_html(ADMIN_HTML)
-                elif self.path == '/api/admin/state':
-                    self._send_json(ros_node.get_admin_snapshot())
+            path = urlsplit(self.path).path
+            session = self._session()
+            if path == "/login":
+                self._send(LOGIN_HTML, "text/html; charset=utf-8")
+            elif path == "/":
+                if not session:
+                    self._send(LOGIN_HTML, "text/html; charset=utf-8")
+                elif session["role"] == "admin":
+                    self._send("", "text/plain", status=302, headers={"Location": "/admin"})
                 else:
-                    self.send_error(404)
-                return
-
-            self.send_error(404)
+                    self._send(CLIENT_HTML, "text/html; charset=utf-8")
+            elif path == "/admin":
+                if not session or session["role"] != "admin":
+                    self._send("", "text/plain", status=302, headers={"Location": "/login"})
+                else:
+                    self._send(ADMIN_HTML, "text/html; charset=utf-8")
+            elif path == "/api/client/state":
+                ses = self._require_role({"operator", "admin"})
+                if not ses:
+                    return
+                self._json(ros_node.get_client_snapshot(ses["username"]))
+            elif path == "/api/admin/state":
+                ses = self._require_role({"admin"})
+                if not ses:
+                    return
+                self._json(ros_node.get_admin_snapshot(ses["username"]))
+            elif path in EXTENSION_GET_HANDLERS:
+                if not self._require_role({"admin"}):
+                    return
+                code, payload = EXTENSION_GET_HANDLERS[path](ros_node, None)
+                self._json(payload, code)
+            else:
+                self._json({"ok": False, "message": "Rute tidak ditemukan."}, 404)
 
         def do_POST(self):
-            length = int(self.headers.get('Content-Length', 0))
-            body = json.loads(self.rfile.read(length).decode('utf-8')) if length > 0 else {}
-
-            # --- Rute Client ---
-            if self.path == '/api/client/navigate':
-                ok, msg = ros_node.navigate_to_room(body.get('room_id', ''), source='CLIENT')
-                self._send_json({'ok': ok, 'message': msg})
+            path = urlsplit(self.path).path
+            if not self._check_origin():
+                self._json({"ok": False, "message": "Origin tidak valid."}, 403)
                 return
-            if self.path == '/api/client/cancel':
-                ok, msg = ros_node.cancel_navigation(source='CLIENT')
-                self._send_json({'ok': ok, 'message': msg})
+            try:
+                body = self._read_json()
+            except (ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                self._json({"ok": False, "message": str(exc)}, 400)
                 return
 
-            # --- Hook Ekstensi Masa Depan ---
-            if self.path in EXTENSION_POST_HANDLERS:
-                code, payload = EXTENSION_POST_HANDLERS[self.path](ros_node, body)
-                self._send_json(payload, code=code)
-                return
-
-            # --- Autentikasi Admin ---
-            if self.path == '/api/admin/login':
-                client_ip = self.client_address[0]
-                ok, token, msg = auth_mgr.authenticate(
-                    str(body.get('username', '')),
-                    str(body.get('password', '')),
-                    client_ip
-                )
-                if ok:
-                    cookie_val = f"{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={SESSION_TTL_SEC}"
-                    self._send_json({'ok': True, 'message': msg}, extra_headers={'Set-Cookie': cookie_val})
-                else:
-                    self._send_json({'ok': False, 'message': msg}, code=401)
-                return
-
-            if self.path == '/api/admin/logout':
-                auth_mgr.revoke_session(self.headers.get('Cookie', ''))
-                self._send_json(
-                    {'ok': True},
-                    extra_headers={'Set-Cookie': f'{SESSION_COOKIE_NAME}=deleted; Path=/; HttpOnly; SameSite=Strict; Max-Age=0'}
-                )
-                return
-
-            # --- Rute Terproteksi Admin ---
-            if self.path.startswith('/api/admin/'):
-                if not self._is_admin():
-                    self._send_json({'ok': False, 'message': 'Akses ditolak. Khusus Administrator.'}, code=401)
+            if path == "/api/login":
+                username = str(body.get("username", ""))[:64]
+                password = str(body.get("password", ""))[:256]
+                ok, session, message = auth_mgr.authenticate(username, password, self.client_address[0])
+                if not ok:
+                    self._json({"ok": False, "message": message}, 401)
                     return
-
-                if self.path == '/api/admin/save_waypoint':
-                    ok, msg = ros_node.record_room_waypoint(body.get('room_id', ''), body.get('label', ''))
-                    self._send_json({'ok': ok, 'message': msg})
-                elif self.path == '/api/admin/navigate':
-                    ok, msg = ros_node.navigate_to_room(body.get('room_id', ''), source='ADMIN')
-                    self._send_json({'ok': ok, 'message': msg})
-                elif self.path == '/api/admin/auto_localize':
-                    ok, msg = ros_node.start_auto_localize(bool(body.get('go_home', True)))
-                    self._send_json({'ok': ok, 'message': msg})
-                elif self.path == '/api/admin/toggle_lock':
-                    ok, msg = ros_node.set_client_lock(bool(body.get('locked', False)))
-                    self._send_json({'ok': ok, 'message': msg})
-                elif self.path == '/api/admin/cancel':
-                    ok, msg = ros_node.cancel_navigation(source='ADMIN')
-                    self._send_json({'ok': ok, 'message': msg})
-                elif self.path == '/api/admin/shutdown':
-                    ok, msg = ros_node.shutdown_jetson()
-                    self._send_json({'ok': ok, 'message': msg})
-                else:
-                    self.send_error(404)
+                token, role = session
+                cookie = (
+                    f"{SESSION_COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict; "
+                    f"Max-Age={SESSION_TTL_SEC}" + ("; Secure" if secure_cookie else "")
+                )
+                self._json({"ok": True, "role": role}, headers={"Set-Cookie": cookie})
                 return
 
-            self.send_error(404)
+            if path == "/api/logout":
+                if not self._session():
+                    self._json({"ok": False, "message": "Sesi tidak valid."}, 401)
+                    return
+                auth_mgr.revoke(self.headers.get("Cookie", ""))
+                cookie = f"{SESSION_COOKIE_NAME}=deleted; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+                if secure_cookie:
+                    cookie += "; Secure"
+                self._json({"ok": True}, headers={"Set-Cookie": cookie})
+                return
 
-    return DualDashboardHandler
+            if path.startswith("/api/admin/"):
+                if not self._require_role({"admin"}):
+                    return
+            elif path.startswith("/api/client/"):
+                if not self._require_role({"operator", "admin"}):
+                    return
+            elif path in EXTENSION_POST_HANDLERS:
+                if not self._require_role({"admin"}):
+                    return
+                code, payload = EXTENSION_POST_HANDLERS[path](ros_node, body)
+                self._json(payload, code)
+                return
+            else:
+                self._json({"ok": False, "message": "Rute tidak ditemukan."}, 404)
+                return
+
+            try:
+                if path == "/api/client/navigate":
+                    ok, message = ros_node.navigate_to_room(body.get("room_id", ""), source="CLIENT")
+                elif path == "/api/client/cancel":
+                    ok, message = ros_node.cancel_navigation(source="CLIENT")
+                elif path == "/api/admin/save_waypoint":
+                    ok, message = ros_node.record_room_waypoint(body.get("room_id", ""), body.get("label", ""))
+                elif path == "/api/admin/navigate":
+                    ok, message = ros_node.navigate_to_room(body.get("room_id", ""), source="ADMIN")
+                elif path == "/api/admin/auto_localize":
+                    ok, message = ros_node.start_auto_localize(bool(body.get("go_home", False)))
+                elif path == "/api/admin/toggle_lock":
+                    ok, message = ros_node.set_client_lock(bool(body.get("locked", False)))
+                elif path == "/api/admin/cancel":
+                    ok, message = ros_node.cancel_navigation(source="ADMIN")
+                elif path == "/api/admin/shutdown":
+                    ok, message = ros_node.shutdown_jetson()
+                else:
+                    self._json({"ok": False, "message": "Rute tidak ditemukan."}, 404)
+                    return
+                self._json({"ok": ok, "message": message}, 200 if ok else 409)
+            except Exception:
+                self.server.logger.error(f"Permintaan dashboard gagal: {path}")
+                self._json({"ok": False, "message": "Permintaan gagal diproses."}, 500)
+
+    return DashboardHandler
 
 
 def main():
-    parser = argparse.ArgumentParser(description='RAMA Dual-Panel Navigation Web Dashboard')
-    parser.add_argument('--set-auth', action='store_true', help='Atur username dan password Admin baru')
+    parser = argparse.ArgumentParser(description="RAMA authenticated local navigation dashboard")
+    parser.add_argument("--set-auth", choices=("admin", "operator"), help="Buat/perbarui akun role")
+    parser.add_argument("--username", help="Username untuk --set-auth")
+    parser.add_argument("--host", default="127.0.0.1", help="Default loopback; LAN gunakan 0.0.0.0 dengan TLS")
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--certfile", default=os.path.join(CERT_DIR, "cert.pem"), help="Sertifikat TLS")
+    parser.add_argument("--keyfile", default=os.path.join(CERT_DIR, "key.pem"), help="Private key TLS")
+    parser.add_argument("--auto-cert", action="store_true", help="Otomatis sinkronkan SAN sertifikat dengan IP DHCP aktif")
     args, _ = parser.parse_known_args()
 
     if args.set_auth:
-        user = input('Masukkan username Admin baru [admin]: ').strip() or 'admin'
-        pw1 = getpass.getpass('Masukkan password Admin baru: ')
-        pw2 = getpass.getpass('Ulangi password Admin baru: ')
-        if not pw1 or pw1 != pw2:
-            print('Gagal: Password kosong atau tidak cocok.')
-            return
-        save_auth_credentials(user, pw1)
-        print(f'Berhasil menyimpan kredensial Admin "{user}" ke {AUTH_FILE}.')
+        username = args.username or input("Username: ").strip()
+        password = getpass.getpass("Password (minimal 12 karakter): ")
+        repeated = getpass.getpass("Ulangi password: ")
+        if password != repeated:
+            parser.error("Password tidak cocok.")
+        try:
+            save_auth_credentials(username, password, args.set_auth)
+        except (ValueError, OSError, json.JSONDecodeError) as exc:
+            parser.error(str(exc))
+        print(f"Akun {args.set_auth} disimpan di {AUTH_FILE}.")
         return
 
-    rclpy.init()
-    node = RoomNavNode()
+    if args.auto_cert:
+        active_ips = ensure_dynamic_tls_cert(args.certfile, args.keyfile)
+        print(f"Sertifikat TLS disinkronkan untuk IP aktif: {active_ips}")
+
+    is_loopback = args.host in ("127.0.0.1", "localhost", "::1")
+    if not is_loopback and not (os.path.exists(args.certfile) and os.path.exists(args.keyfile)):
+        parser.error("Akses LAN memerlukan sertifikat TLS (--auto-cert atau --certfile/--keyfile).")
+    if not 1 <= args.port <= 65535:
+        parser.error("Port harus antara 1 dan 65535.")
+
     auth_mgr = AuthManager()
-    executor = MultiThreadedExecutor()
-    executor.add_node(node)
-
-    ros_thread = threading.Thread(target=executor.spin, daemon=True)
-    ros_thread.start()
-
-    server = ThreadingHTTPServer(('0.0.0.0', 8080), make_handler(node, auth_mgr))
-    node.get_logger().info('Web Dual-Panel berjalan: Client (/) | Admin (/admin)')
+    rclpy.init()
+    node = None
+    server = None
+    executor = None
+    ros_thread = None
     try:
-        server.serve_forever()
+        node = RoomNavNode()
+        executor = MultiThreadedExecutor(num_threads=2)
+        executor.add_node(node)
+        ros_thread = threading.Thread(target=executor.spin, name="ros-executor", daemon=True)
+        ros_thread.start()
+        use_tls = os.path.exists(args.certfile) and os.path.exists(args.keyfile)
+        handler = make_handler(node, auth_mgr, secure_cookie=use_tls)
+        server = ThreadingHTTPServer((args.host, args.port), handler)
+        server.daemon_threads = True
+        server.request_queue_size = 16
+        server.logger = node.get_logger()
+        if use_tls:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            context.minimum_version = ssl.TLSVersion.TLSv1_2
+            context.load_cert_chain(args.certfile, args.keyfile)
+            server.socket = context.wrap_socket(server.socket, server_side=True)
+        node.get_logger().info(f"Dashboard HTTPS berjalan di {args.host}:{args.port} (IP: {_detect_local_ipv4s()})")
+        server.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
         pass
     finally:
-        server.shutdown()
-        node.destroy_node()
-        rclpy.shutdown()
+        if server:
+            server.shutdown()
+            server.server_close()
+        if executor:
+            executor.shutdown()
+        if node:
+            node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+        if ros_thread and ros_thread.is_alive():
+            ros_thread.join(timeout=2.0)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
