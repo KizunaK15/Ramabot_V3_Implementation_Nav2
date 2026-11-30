@@ -1,5 +1,21 @@
+# Python
 __pycache__/
 *.py[cod]
 *$py.class
+
+# Log, cadangan, rekaman data
 *.log
+*.bak
+*.bak.*
+*.bag
+*.db3
+
+# Artefak build colcon (jika repo dipindah ke root workspace)
+build/
+install/
+log/
+
+# Kredensial & berkas lokal — jangan pernah di-commit
+dashboard_auth.json
+*_auth.json
 .DS_Store

@@ -9,7 +9,7 @@ def generate_launch_description():
     pkg_share = get_package_share_directory('rama_navigation')
     nav2_bringup_dir = get_package_share_directory('nav2_bringup')
 
-    default_map_file = os.path.join(pkg_share, 'maps', 'peta_ruangan.yaml')
+    default_map_file = os.path.join(pkg_share, 'maps', 'ramabot_map.yaml')
     default_params_file = os.path.join(pkg_share, 'config', 'nav2_params.yaml')
 
     map_file = LaunchConfiguration('map')

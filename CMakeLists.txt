@@ -20,4 +20,9 @@ install(
   DESTINATION lib/${PROJECT_NAME}
 )
 
+install(PROGRAMS
+  scripts/room_nav_dashboard.py
+  DESTINATION lib/${PROJECT_NAME}
+)
+
 ament_package()
