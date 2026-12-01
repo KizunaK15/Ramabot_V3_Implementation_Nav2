@@ -4,7 +4,7 @@
 
 # 🤖 RAMABOT V3 — Sistem Navigasi Otonom ROS 2 Nav2 & Peta Hibrida Metrik–Semantik
 
-**Navigasi otonom berbasis ROS 2 Humble & Navigation2 (Nav2) untuk RAMABOT V3 (Robot Asisten Medis Autonomous) pada NVIDIA Jetson Xavier NX, dengan dashboard web waypoint semantik dan operasi otomatis saat *booting*.**
+**Navigasi otonom berbasis ROS 2 Humble & Navigation2 (Nav2) untuk RAMABOT V3 (Robot Asisten Medis Autonomous) pada NVIDIA Jetson Xavier NX, dengan *dual-role* HTTPS web dashboard waypoint semantik dan operasi otomatis saat *booting*.**
 
 ![ROS 2](https://img.shields.io/badge/ROS%202-Humble%20Hawksbill-22314E?logo=ros&logoColor=white)
 ![Nav2](https://img.shields.io/badge/Navigation2-Nav2-0A66C2)
@@ -45,21 +45,21 @@ RAMABOT V3 menggunakan arsitektur komputasi terdistribusi dua tingkat (*two-tier
 
 | Subsistem | Spesifikasi & Konfigurasi | Peran Sistem |
 | :--- | :--- | :--- |
-| **High-Level Computer** | NVIDIA Jetson Xavier NX (`MODE_15W_6CORE` + `jetson_clocks`, Ubuntu 22.04 LTS, ROS 2 Humble, IP statis `192.168.137.8`) | Lokalisasi AMCL, SLAM, Costmap 2D, Global & Local Path Planning (Nav2), dashboard web, Visualisasi WebSocket |
+| **High-Level Computer** | NVIDIA Jetson Xavier NX (`MODE_15W_6CORE` + `jetson_clocks`, Ubuntu 22.04 LTS, ROS 2 Humble, Wi-Fi SSID `Ramabot`, mDNS `ramabotv3-xavier.local`) | Lokalisasi AMCL, SLAM, Costmap 2D, Global & Local Path Planning (Nav2), *dual-role* HTTPS dashboard, dan visualisasi WebSocket |
 | **Low-Level Controller** | M5Stack Core Grey (ESP32 @ 240 MHz) + Motor DC PG-45 + Driver BTS7960 24V, penggerak diferensial 2 roda aktif | Kontrol kecepatan *closed-loop* PID dual-loop (kecepatan linier & *heading* IMU MPU6886), pembacaan encoder |
 | **Sensor LiDAR 2D** | Slamtec RPLIDAR A2M8 (`/dev/rplidar` @ 115200 bps, mode `Sensitivity`) | Pemindaian rintangan $360^\circ$ & lokalisasi berbasis peta |
 | **Jembatan Serial** | `mapping_odom_bridge.py` (`/dev/m5stack` @ 115200 bps) | Konversi `/cmd_vel` (`CMD:v,w\n`) ke serial M5Stack & publikasi `/odom` serta TF `odom -> base_footprint` |
-| **Visualisasi Headless** | Foxglove Bridge (`ws://192.168.137.8:8765`) | Monitoring peta, *costmap*, TF tree, dan pengiriman *2D Pose Estimate* / *2D Nav Goal* tanpa membebani GPU Jetson |
-| **Antarmuka Operator** | Web dashboard terautentikasi (port `8080`) | Kalibrasi dan navigasi waypoint semantik, *global auto-localization*, *safe shutdown* |
+| **Visualisasi Headless** | Foxglove Bridge (`ws://ramabotv3-xavier.local:8765` atau `ws://<IP-Jetson>:8765`) | Monitoring peta, *costmap*, TF tree, dan pengiriman *2D Pose Estimate* / *2D Nav Goal* tanpa membebani GPU Jetson |
+| **Antarmuka Pengguna** | *Dual-Role* HTTPS Web Dashboard (port `8080`, TLS 1.2+ dengan `--auto-cert`) | Pemisahan peran **Operator** (`/` untuk pengantaran ruangan) dan **Admin** (`/admin` untuk kalibrasi, *auto-localization*, penguncian uji, & *safe shutdown*) |
 
 ### 🗺️ Diagram Alur Sistem
 
 ```mermaid
 flowchart LR
-    subgraph OP["👤 Operator"]
+    subgraph OP["👤 Pengguna (Admin & Operator)"]
         direction TB
-        WEB["Web Dashboard<br/>:8080 · terautentikasi"]
-        FOXC["Foxglove Studio<br/>ws://192.168.137.8:8765"]
+        WEB["HTTPS Web Dashboard :8080<br/>Admin (/admin) · Operator (/)"]
+        FOXC["Foxglove Studio<br/>ws://ramabotv3-xavier.local:8765"]
     end
     subgraph HL["🧠 High-Level — Jetson Xavier NX"]
         direction TB
@@ -94,8 +94,8 @@ flowchart LR
 | `config/nav2_params.yaml` | Konfigurasi AMCL (`max_particles: 6000`), DWB Local Planner ($295$ sampel lintasan), NavfnPlanner (A*), dan Costmap 2D (`inflation_radius: 0.40`) |
 | `launch/robot_bringup_launch.py` | Inisialisasi serial odometri, sensor LiDAR, filter bodi, URDF/TF, dan Foxglove Bridge |
 | `launch/nav2_launch.py` | Peluncuran `map_server`, `amcl`, `planner_server`, `controller_server`, `behavior_server`, dan `bt_navigator` |
-| `launch/autostart_rama_launch.py` | *Master launch* bertahap ($t = 0\text{ s}, 4\text{ s}, 7\text{ s}$) untuk eksekusi otomatis saat *booting* via `systemd` |
-| `scripts/room_nav_dashboard.py` | Antarmuka web lokal terautentikasi (port `8080`) untuk kalibrasi dan navigasi waypoint semantik (`Home`, `R MST 3.03` – `R MST 3.06`), *global auto-localization*, serta *safe shutdown* |
+| `launch/autostart_rama_launch.py` | *Master launch* bertahap ($t = 0\text{ s}, 4\text{ s}, 7\text{ s}$) untuk eksekusi otomatis saat *booting* via `systemd` (meluncurkan dashboard dengan `--host 0.0.0.0 --port 8080 --auto-cert`) |
+| `scripts/room_nav_dashboard.py` | Antarmuka web lokal HTTPS terenkripsi berbasis RBAC (`admin` & `operator`) dengan PBKDF2-HMAC-SHA256 (`310.000` iterasi), penyimpanan atomik, dan sinkronisasi otomatis SAN sertifikat TLS |
 | `scripts/scan_body_filter.py` | Penyaring pantulan bodi dan 8 tiang penyangga dari data LiDAR |
 
 <div align="right"><a href="#top">⬆ kembali ke atas</a></div>
@@ -127,8 +127,8 @@ sudo nvpmodel -q       # verifikasi mode aktif
 
 <br>
 
-* Dimensi fisik bodi ($0.57\text{ m} \times 0.50\text{ m}$) memiliki radius sirkumskrip sudut terluar $r_{\text{sudut}} = \sqrt{0.285^2 + 0.250^2} \approx 0.379\text{ m}$.
-* Mengganti `robot_radius` lingkaran dengan `footprint: "[[0.285, 0.25], [0.285, -0.25], [-0.285, -0.25], [-0.285, 0.25]]"` dan mengatur `inflation_radius: 0.40` m (`cost_scaling_factor: 3.0`) untuk mencegah sudut terluar bodi menyenggol rintangan saat bermanuver.
+- Dimensi fisik bodi ($0.57\text{ m} \times 0.50\text{ m}$) memiliki radius sirkumskrip sudut terluar $r_{\text{sudut}} = \sqrt{0.285^2 + 0.250^2} \approx 0.379\text{ m}$.
+- Mengganti `robot_radius` lingkaran dengan `footprint: "[[0.285, 0.25], [0.285, -0.25], [-0.285, -0.25], [-0.285, 0.25]]"` dan mengatur `inflation_radius: 0.40` m (`cost_scaling_factor: 3.0`) untuk mencegah sudut terluar bodi menyenggol rintangan saat bermanuver.
 
 </details>
 
@@ -137,8 +137,8 @@ sudo nvpmodel -q       # verifikasi mode aktif
 
 <br>
 
-* Menyaring data mentah LiDAR (`/scan_raw`) di dalam batas kotak fisik robot ($\vert{}x\vert{} \le 0.30\text{ m}$, $\vert{}y\vert{} \le 0.265\text{ m}$) sebelum dipublikasikan ke `/scan`.
-* Menghilangkan 8 titik pantulan palsu tiang penyangga struktur atas robot dari *local costmap* dan *global costmap*.
+- Menyaring data mentah LiDAR (`/scan_raw`) di dalam batas kotak fisik robot ($\vert{}x\vert{} \le 0.30\text{ m}$, $\vert{}y\vert{} \le 0.265\text{ m}$) sebelum dipublikasikan ke `/scan`.
+- Menghilangkan 8 titik pantulan palsu tiang penyangga struktur atas robot dari *local costmap* dan *global costmap*.
 
 </details>
 
@@ -147,7 +147,7 @@ sudo nvpmodel -q       # verifikasi mode aktif
 
 <br>
 
-* Mengaktifkan `observation_persistence: 2.0` detik pada `local_costmap` agar rintangan kecil yang sempat tertutup bayangan sudut tiang penyangga selama manuver belok tetap dipertahankan dalam peta lokal.
+- Mengaktifkan `observation_persistence: 2.0` detik pada `local_costmap` agar rintangan kecil yang sempat tertutup bayangan sudut tiang penyangga selama manuver belok tetap dipertahankan dalam peta lokal.
 
 </details>
 
@@ -170,34 +170,18 @@ sudo nvpmodel -q       # verifikasi mode aktif
 <a id="waypoint"></a>
 ## 3. Koordinat Waypoint Semantik Terkalibrasi (`ramabot_map.yaml`)
 
-Peta statis referensi menggunakan resolusi $0{,}05\text{ m/piksel}$ ($641 \times 456\text{ piksel}$). Berkas waypoint disimpan di `~/ramabot_waypoints/classrooms_waypoints.yaml`.
+Peta statis referensi menggunakan resolusi $0{,}05\text{ m/piksel}$ ($641 \times 456\text{ piksel}$). Berkas waypoint disimpan secara persisten di luar workspace `colcon` pada `~/ramabot_waypoints/classrooms_waypoints.yaml`.
 
 | ID Titik | Label Semantik (Gedung MST Lt. 3) | $x$ [m] | $y$ [m] | $q_z$ | $q_w$ | Keterangan |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| `Home` | Homing Position (Base) | Terkalibrasi lokal | Terkalibrasi lokal | - | - | Titik awal/akhir siklus navigasi |
-| `R_MST_3_03` | **R MST 3.03** | `12.190` | `1.360` | `0.70711` | `0.70711` | Menghadap ambang pintu R MST 3.03 |
+| `Home` | **Homing Position (Base)** | `0.908` | `-2.923` | `0.73379` | `0.67938` | Titik awal/akhir siklus navigasi |
+| `R_MST_3_03` | **R MST 3.03** | `12.180` | `1.346` | `0.74064` | `0.67190` | Menghadap ambang pintu R MST 3.03 |
 | `R_MST_3_04` | **R MST 3.04** | `15.560` | `1.360` | `0.70711` | `0.70711` | Menghadap ambang pintu R MST 3.04 |
-| `R_MST_3_05` | **R MST 3.05** | `15.560` | `-1.176` | `-0.70711` | `0.70711` | Menghadap ambang pintu R MST 3.05 |
-| `R_MST_3_06` | **R MST 3.06** | `12.190` | `-1.176` | `-0.70711` | `0.70711` | Menghadap ambang pintu R MST 3.06 |
+| `R_MST_3_05` | **R MST 3.05** | `15.438` | `-1.180` | `-0.66077` | `0.75059` | Menghadap ambang pintu R MST 3.05 |
+| `R_MST_3_06` | **R MST 3.06** | `12.373` | `-1.314` | `-0.71808` | `0.69596` | Menghadap ambang pintu R MST 3.06 |
 
 > [!NOTE]
 > `ID Titik` memakai garis bawah (`R_MST_3_03`) karena menjadi kunci pada berkas YAML, sedangkan label yang tampil di dashboard ditulis `R MST 3.03`.
-
-<details>
-<summary><b>🔄 Migrasi dari penamaan lama (<code>Kelas_3A</code> – <code>Kelas_3D</code>)</b></summary>
-
-<br>
-
-| Nama lama | Nama resmi MST | ID baru |
-| :--- | :--- | :--- |
-| `Kelas_3A` | R MST 3.03 | `R_MST_3_03` |
-| `Kelas_3B` | R MST 3.04 | `R_MST_3_04` |
-| `Kelas_3D` | R MST 3.05 | `R_MST_3_05` |
-| `Kelas_3C` | R MST 3.06 | `R_MST_3_06` |
-
-Koordinat setiap titik tidak berubah; hanya nama dan urutannya yang mengikuti nomenklatur resmi gedung. Pose `Home` yang sudah dikalibrasi dipertahankan.
-
-</details>
 
 <div align="right"><a href="#top">⬆ kembali ke atas</a></div>
 
@@ -216,7 +200,7 @@ rama_navigation/
 ├── launch/
 │   ├── robot_bringup_launch.py           # Bringup hardware: URDF, serial odometri, RPLIDAR, filter scan, Foxglove
 │   ├── nav2_launch.py                    # Stack navigasi otonom Nav2 + Map Server + AMCL
-│   ├── autostart_rama_launch.py          # Master launch bertahap untuk autostart systemd
+│   ├── autostart_rama_launch.py          # Master launch bertahap untuk autostart systemd (HTTPS + --auto-cert)
 │   ├── slam_launch.py                    # Pemetaan ruangan (SLAM)
 │   └── sim_launch.py                     # Simulasi Gazebo & RViz
 ├── maps/
@@ -228,7 +212,7 @@ rama_navigation/
 │   ├── mapping_odom_bridge.py            # Node serial bidirectional Jetson <-> M5Stack Core Grey
 │   ├── mcu_odometry_node.py              # Node odometri MCU
 │   ├── scan_body_filter.py               # Filter LaserScan kotak bodi & 8 tiang penyangga
-│   └── room_nav_dashboard.py             # Dashboard web waypoint semantik (port 8080)
+│   └── room_nav_dashboard.py             # Dual-role HTTPS web dashboard (Admin & Operator, port 8080)
 ├── urdf/                                 # Model kinematik & visual Xacro RAMABOT V3
 │   ├── robot.urdf.xacro                  # Berkas utama
 │   ├── robot_core.xacro  lidar.xacro  face.xacro
@@ -249,15 +233,15 @@ rama_navigation/
 ### ✅ Prasyarat
 
 - [ ] Jetson Xavier NX dengan Ubuntu 22.04 LTS & ROS 2 Humble terpasang
-- [ ] Nav2, SLAM Toolbox, dan Foxglove Bridge terpasang
+- [ ] Nav2, SLAM Toolbox, Foxglove Bridge, dan `avahi-daemon` terpasang
 - [ ] Perangkat `/dev/rplidar` dan `/dev/m5stack` terdeteksi
-- [ ] Jetson & laptop monitoring berada pada jaringan yang sama
+- [ ] Jetson & perangkat monitoring terhubung pada Wi-Fi **`Ramabot`**
 
 ### 📥 Unduh & Build
 
 ```bash
 mkdir -p ~/rama_nav_ws/src && cd ~/rama_nav_ws/src
-git clone https://github.com/KizunaK15/Ramabot_V3_Implementation_Nav2.git rama_navigation
+git clone [https://github.com/KizunaK15/Ramabot_V3_Implementation_Nav2.git](https://github.com/KizunaK15/Ramabot_V3_Implementation_Nav2.git) rama_navigation
 
 cd ~/rama_nav_ws
 rosdep install --from-paths src --ignore-src -r -y
@@ -266,40 +250,51 @@ source install/setup.bash
 ```
 
 > [!TIP]
-> Dengan `--symlink-install`, perubahan pada file `config/`, `launch/`, dan `scripts/` langsung berlaku tanpa *rebuild* ulang.
+> Dengan `--symlink-install`, perubahan pada berkas `config/`, `launch/`, dan `scripts/` langsung berlaku tanpa *rebuild* ulang.
 
 Pada tiap terminal baru, jalankan dahulu `source ~/rama_nav_ws/install/setup.bash`.
 
-### 🔐 Pengaturan Akun Operator Dashboard
+### 🔐 Pengaturan Akun Dual-Role Dashboard (`admin` & `operator`)
 
-Sebelum menjalankan dashboard untuk pertama kali, tetapkan kredensial operator. Kredensial disimpan terenkripsi (PBKDF2-HMAC-SHA256) pada `~/ramabot_waypoints/dashboard_auth.json`.
+Sebelum menjalankan dashboard untuk pertama kali, wajib dibuat dua akun dengan peran terpisah (`admin` dan `operator`, kata sandi minimal 12 karakter). Kredensial disimpan terenkripsi (`PBKDF2-HMAC-SHA256`, `310.000` iterasi) pada `~/ramabot_waypoints/dashboard_auth.json` dengan izin `0600`:
 
 ```bash
-ros2 run rama_navigation room_nav_dashboard.py --set-auth
+ros2 run rama_navigation room_nav_dashboard.py --set-auth admin
+ros2 run rama_navigation room_nav_dashboard.py --set-auth operator
 ```
 
+| Peran | Rute Web | Hak Akses Utama |
+| :--- | :---: | :--- |
+| **`admin`** | `/admin` | Telemetri lengkap (pose TF, kovariansi AMCL, RAM, suhu Jetson), kalibrasi waypoint, `Reinitialize AMCL`, penguncian panel operator saat pengambilan data, navigasi, dan *safe shutdown* Jetson |
+| **`operator`** | `/` | Antarmuka klinis ringkas untuk memilih tujuan pengantaran ruangan (`R MST 3.03` – `R MST 3.06`, `Home`) dan tombol **Hentikan Robot** (otomatis terkunci saat mode uji diaktifkan Admin) |
+
 > [!CAUTION]
-> Berkas `dashboard_auth.json` berada di luar repositori dan **tidak boleh** di-*commit*. `.gitignore` sudah memblokir nama berkas tersebut sebagai pengaman tambahan.
+> Berkas `dashboard_auth.json` dan direktori `certs/` berada di `~/ramabot_waypoints/` (di luar repositori) dan **tidak boleh** di-*commit* ke Git.
 
 ### 🚀 Pilih Mode Operasi
 
 <details open>
-<summary><b>🤖 A. Mode Otomatis (systemd Autostart)</b></summary>
+<summary><b>🤖 A. Mode Otomatis (systemd Autostart — HTTPS LAN & Android)</b></summary>
 
 <br>
 
 ```bash
 sudo systemctl enable --now rama-navigation.service
 sudo systemctl status rama-navigation.service
+
+# Cek daftar alamat HTTPS aktif (IP DHCP Wi-Fi "Ramabot" dan mDNS .local)
+for ip in $(hostname -I); do echo "https://${ip}:8080"; done
+echo "https://$(hostname).local:8080"
 ```
 
-Akses antarmuka kendali melalui peramban di `http://192.168.137.8:8080`, lakukan login, lalu tekan **Auto-Lokalisasi & Pulang ke Home** agar robot menyebarkan partikel AMCL dan mengenali posisinya di peta secara otomatis.
+1. Hubungkan perangkat ke Wi-Fi **`Ramabot`**. Pada perangkat **Android**, pilih **Tetap terhubung (*Keep Wi-Fi connection*)** jika muncul notifikasi jaringan tanpa akses internet agar lalu lintas tidak dialihkan ke data seluler.
+2. Buka salah satu URL **`https://...`** di atas (pada peringatan sertifikat *self-signed*, pilih **Advanced $\rightarrow$ Proceed**), lalu masuk sebagai **`admin`** atau **`operator`**.
 
 ```mermaid
 flowchart LR
-    A["Buka dashboard<br/>192.168.137.8:8080"] --> B["Login operator"]
-    B --> C["Auto-Lokalisasi<br/>& Pulang ke Home"]
-    C --> D["AMCL menyebar partikel<br/>& mengenali posisi di peta"]
+    A["Buka HTTPS Dashboard<br/>https://<IP-Jetson>:8080"] --> B["Login RBAC<br/>Admin / Operator"]
+    B --> C["Admin Console (/admin)<br/>Reinitialize AMCL & cek kovariansi"]
+    C --> D["Kunci Panel Operator<br/>(saat pengambilan data n=5)"]
     D --> E["Pilih waypoint<br/>R MST 3.03 – 3.06"]
     E --> F["Nav2 menavigasi robot"]
     F --> G["Kembali ke Home"]
@@ -312,7 +307,7 @@ flowchart LR
 
 <br>
 
-Hentikan layanan otomatis terlebih dahulu agar tidak ada node ganda, lalu jalankan setiap perintah pada terminal terpisah.
+Hentikan layanan otomatis terlebih dahulu agar tidak ada *node* ganda, lalu jalankan setiap perintah pada terminal terpisah:
 
 ```bash
 sudo systemctl stop rama-navigation.service
@@ -330,11 +325,11 @@ ros2 launch rama_navigation nav2_launch.py
 ```
 
 ```bash
-# Terminal 3: Web Dashboard Terproteksi
-ros2 run rama_navigation room_nav_dashboard.py
+# Terminal 3: Dual-Role HTTPS Web Dashboard dengan Auto-Sync Sertifikat TLS
+ros2 run rama_navigation room_nav_dashboard.py --host 0.0.0.0 --port 8080 --auto-cert
 ```
 
-Alternatif tanpa dashboard: buka **Foxglove Studio** → *Open connection* → *Foxglove WebSocket* → `ws://192.168.137.8:8765`, lalu kirim **2D Pose Estimate** untuk menginisialisasi AMCL dan **2D Nav Goal** untuk memulai navigasi.
+Alternatif visualisasi tanpa dashboard: buka **Foxglove Studio** $\rightarrow$ *Open connection* $\rightarrow$ *Foxglove WebSocket* $\rightarrow$ `ws://ramabotv3-xavier.local:8765`, lalu kirim **2D Pose Estimate** untuk menginisialisasi AMCL dan **2D Nav Goal** untuk memulai navigasi.
 
 </details>
 
@@ -384,11 +379,11 @@ ros2 lifecycle get /controller_server    # status node Nav2
 
 | Metode | Mekanisme |
 | :--- | :--- |
-| **Web Dashboard** (terautentikasi) | Tombol **Matikan Jetson** pada `http://192.168.137.8:8080` membatalkan navigasi aktif, mengirim kecepatan nol ke `/cmd_vel`, lalu memicu `sudo /bin/systemctl poweroff`. |
+| **Admin Console Dashboard** (terautentikasi) | Tombol **Shutdown Jetson** pada `https://<IP-Jetson>:8080/admin` membatalkan navigasi aktif, lalu mengeksekusi `sudo /bin/systemctl poweroff`. |
 | **Tombol Fisik GPIO** (opsional) | Daemon `/usr/local/bin/jetson_shutdown_button.py` (`jetson-shutdown-button.service`) memantau *push-button Normally Open* pada **Pin 29 (GPIO01)** dan **Pin 30 (GND)** dengan durasi tekan-tahan **$2{,}0\text{ detik}$** untuk mencegah *shutdown* tidak sengaja akibat getaran robot. |
 
 > [!WARNING]
-> Selalu matikan Jetson lewat dashboard atau tombol fisik sebelum memutus daya baterai, agar sistem berkas tidak rusak.
+> Selalu matikan Jetson lewat Admin Console dashboard atau tombol fisik sebelum memutus daya baterai, agar sistem berkas dan data kalibrasi tidak rusak.
 
 <div align="right"><a href="#top">⬆ kembali ke atas</a></div>
 
@@ -426,32 +421,34 @@ Periksa kabel USB dan aturan `udev` yang membuat *symlink* perangkat.
 </details>
 
 <details>
-<summary><b>🌐 Foxglove atau dashboard tidak bisa dibuka</b></summary>
+<summary><b>📱 Dashboard tidak bisa diakses dari Android atau setelah ganti jaringan Wi-Fi</b></summary>
 
 <br>
 
+1. Pastikan menggunakan awalan protokol **`https://`** (bukan `http://`) dan alamat IP aktif dari `hostname -I`.
+2. Pada Android, pastikan opsi **Tetap terhubung (*Keep Wi-Fi connection*)** dipilih pada Wi-Fi `Ramabot` atau matikan sementara data seluler.
+3. Jika IP DHCP baru saja berubah saat Jetson sudah menyala, paksa regenerasi SAN sertifikat TLS dan buka port firewall:
+
 ```bash
-ss -tlnp | grep -E '8765|8080'                    # kedua port harus LISTEN
-hostname -I                                       # pastikan IP Jetson satu jaringan dengan laptop
-sudo systemctl status rama-navigation.service
-journalctl -u rama-navigation.service -b --no-pager | tail -n 50
+rm -f ~/ramabot_waypoints/certs/cert.pem.san
+sudo systemctl restart rama-navigation.service
+ss -tlnp | grep -E '8765|8080'
 ```
 
 </details>
 
 <details>
-<summary><b>🏷️ Kartu ruangan di dashboard masih menampilkan nama lama (<code>Kelas_3A</code> dst.)</b></summary>
+<summary><b>🔑 Gagal memulai layanan karena error <code>Harus ada akun admin dan operator</code></b></summary>
 
 <br>
 
-Berkas waypoint aktif masih memakai kunci lama. Periksa isinya dan pastikan kunci `R_MST_3_03` – `R_MST_3_06` ada:
+Kedua peran (`admin` dan `operator`) wajib terdaftar di `~/ramabot_waypoints/dashboard_auth.json`. Buat ulang akun yang kurang lalu *restart* layanan:
 
 ```bash
-cat ~/ramabot_waypoints/classrooms_waypoints.yaml
+ros2 run rama_navigation room_nav_dashboard.py --set-auth admin
+ros2 run rama_navigation room_nav_dashboard.py --set-auth operator
 sudo systemctl restart rama-navigation.service
 ```
-
-Muat ulang halaman dashboard di peramban setelah layanan aktif kembali.
 
 </details>
 
